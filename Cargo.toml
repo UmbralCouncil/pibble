@@ -1,0 +1,22 @@
+[package]
+name = "pibble"
+version = "0.1.0"
+edition = "2021"
+description = "Pibble: an accessibility-first Linux terminal emulator (Phase 1 foundation)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "pibble"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pibble"
+path = "src/main.rs"
+
+[dependencies]
+alacritty_terminal = "=0.26.0"
+portable-pty = "0.9"
+gtk4 = { version = "0.10", features = ["v4_16"] }
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+Xvfb :97 -screen 0 1280x800x24 >/tmp/pibble-xvfb.log 2>&1 &
+xvfb_pid=$!
+trap 'kill "$xvfb_pid" 2>/dev/null || true' EXIT
+sleep 1
+DISPLAY=:97 dbus-run-session -- sh -c '
+  /tmp/pibble-accessibility-spike >/tmp/pibble-accessibility-app.log 2>&1 &
+  app_pid=$!
+  python3 spikes/accessibility/query.py
+  wait "$app_pid"
+'

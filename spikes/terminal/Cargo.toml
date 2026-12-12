@@ -1,0 +1,8 @@
+[package]
+name = "pibble-terminal-spike"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+alacritty_terminal = "=0.26.0"
+portable-pty = "0.9.0"

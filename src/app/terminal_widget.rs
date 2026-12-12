@@ -1,0 +1,656 @@
+//! The GTK terminal widget.
+//!
+//! This is deliberately *thin*: it owns the [`TerminalState`], the PTY
+//! `Session`, selection/scroll *view* state, and event controllers, and it
+//! implements `GtkAccessibleText` by delegating to the pure projections in
+//! [`crate::terminal`] / [`crate::accessibility`]. Parsing lives in
+//! `terminal`, process I/O in `pty`, painting in `render`.
+
+use crate::accessibility::{self, Granularity};
+use crate::app::keys::{translate, KeyAction};
+use crate::config::Config;
+use crate::pty::{Session, SessionEvent};
+use crate::render;
+use crate::terminal::TerminalState;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+use gtk4::{
+    gdk, graphene, pango, AccessibleTextContentChange, AccessibleTextRange, EventControllerKey,
+    EventControllerScroll, GestureClick, GestureDrag,
+};
+use std::cell::RefCell;
+use std::time::Duration;
+
+pub(crate) fn debug_enabled() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("PIBBLE_DEBUG").is_some())
+}
+
+struct Inner {
+    config: Config,
+    term: TerminalState,
+    session: Option<Session>,
+    scroll_offset: usize,
+    selection: Option<(usize, usize)>, // char offsets, start <= end
+    drag_anchor: Option<usize>,
+    cell_w: f64,
+    cell_h: f64,
+    font: pango::FontDescription,
+    exited: bool,
+    text_cache: Option<String>,
+}
+
+impl Inner {
+    fn invalidate_text(&mut self) {
+        self.text_cache = None;
+    }
+    fn text(&mut self) -> String {
+        if self.text_cache.is_none() {
+            self.text_cache = Some(self.term.all_text());
+        }
+        self.text_cache.clone().unwrap()
+    }
+}
+
+pub mod imp {
+    use super::*;
+    pub struct TerminalWidgetImp {
+        inner: RefCell<Inner>,
+    }
+
+    impl TerminalWidgetImp {
+        pub(super) fn configure(&self, config: Config) {
+            let mut inner = self.inner.borrow_mut();
+            inner.term = TerminalState::new(config.columns, config.rows, config.scrollback);
+            inner.font = pango::FontDescription::from_string(&config.font);
+            inner.config = config;
+            inner.scroll_offset = 0;
+            inner.selection = None;
+            inner.exited = false;
+            inner.invalidate_text();
+        }
+
+        /// Spawn the shell and start polling PTY events on the main loop.
+        pub(super) fn start(&self) {
+            {
+                let cfg = self.inner.borrow().config.clone();
+                let (cols, rows) = (cfg.columns, cfg.rows);
+                match Session::spawn_shell(cfg.shell.as_deref(), cols, rows) {
+                    Ok(session) => {
+                        let mut inner = self.inner.borrow_mut();
+                        inner.session = Some(session);
+                    }
+                    Err(e) => {
+                        let mut inner = self.inner.borrow_mut();
+                        // Surface the failure in the terminal itself.
+                        let msg = format!("[pibble: failed to spawn shell: {e}]\r\n");
+                        inner.term.feed(msg.as_bytes());
+                        inner.exited = true;
+                        inner.invalidate_text();
+                        return;
+                    }
+                }
+            }
+            let weak = self.obj().downgrade();
+            glib::timeout_add_local(Duration::from_millis(8), move || {
+                let Some(obj) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                obj.imp().poll_events();
+                glib::ControlFlow::Continue
+            });
+        }
+
+        pub fn terminate(&self) {
+            if let Some(session) = self.inner.borrow_mut().session.as_mut() {
+                session.terminate();
+            }
+        }
+
+        /// Drain pending PTY events (called on a timer). Output is coalesced:
+        /// one accessible content-change notification per batch, never one per
+        /// incoming character.
+        fn poll_events(&self) {
+            let mut datas: Vec<Vec<u8>> = Vec::new();
+            let mut exited_now = false;
+            {
+                let inner = self.inner.borrow();
+                if let Some(session) = inner.session.as_ref() {
+                    loop {
+                        match session.events.try_recv() {
+                            Ok(SessionEvent::Data(bytes)) => datas.push(bytes),
+                            Ok(SessionEvent::Exited(_)) => exited_now = true,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            if exited_now {
+                self.inner.borrow_mut().exited = true;
+            }
+            if datas.is_empty() && !exited_now {
+                return;
+            }
+
+            let (old_len, old_caret) = {
+                let inner = self.inner.borrow();
+                (
+                    inner.term.all_text().chars().count(),
+                    inner.term.caret_offset(),
+                )
+            };
+            {
+                let mut inner = self.inner.borrow_mut();
+                for d in &datas {
+                    inner.term.feed(d);
+                }
+                if inner.scroll_offset == 0 {
+                    // Stay pinned to the live bottom while following output.
+                }
+                inner.invalidate_text();
+            }
+            let new_len = {
+                let inner = self.inner.borrow();
+                inner.term.all_text().chars().count()
+            };
+
+            let obj = self.obj();
+            if let Ok(at) = obj.clone().dynamic_cast::<gtk4::AccessibleText>() {
+                if new_len >= old_len && new_len > old_len {
+                    at.update_contents(
+                        AccessibleTextContentChange::Insert,
+                        old_len as u32,
+                        new_len as u32,
+                    );
+                } else if new_len < old_len {
+                    at.update_contents(
+                        AccessibleTextContentChange::Remove,
+                        new_len as u32,
+                        old_len as u32,
+                    );
+                }
+                let caret = self.inner.borrow().term.caret_offset();
+                if caret != old_caret {
+                    at.update_caret_position();
+                }
+            }
+            if exited_now {
+                obj.announce(
+                    "Process exited. Close the window to quit.",
+                    gtk4::AccessibleAnnouncementPriority::Medium,
+                );
+            }
+            obj.queue_draw();
+        }
+
+        fn write_input(&self, bytes: &[u8]) {
+            if debug_enabled() {
+                eprintln!(
+                    "[pibble] write {} bytes: {:?}",
+                    bytes.len(),
+                    String::from_utf8_lossy(bytes)
+                );
+            }
+            let inner = self.inner.borrow();
+            if let Some(session) = inner.session.as_ref() {
+                session.write(bytes);
+            }
+        }
+
+        fn scroll_lines(&self, delta: i32) {
+            let obj = self.obj();
+            let mut inner = self.inner.borrow_mut();
+            let history = inner.term.history_size();
+            if delta == i32::MAX / 2 {
+                inner.scroll_offset = history; // Page Up
+            } else if delta == i32::MIN / 2 {
+                inner.scroll_offset = 0; // Page Down
+            } else if delta < 0 {
+                inner.scroll_offset = inner.scroll_offset.saturating_sub((-delta) as usize);
+            } else {
+                inner.scroll_offset = (inner.scroll_offset + delta as usize).min(history);
+            }
+            if inner.scroll_offset > history {
+                inner.scroll_offset = history;
+            }
+            drop(inner);
+            obj.queue_draw();
+        }
+
+        fn ensure_metrics(&self) {
+            let mut inner = self.inner.borrow_mut();
+            if inner.cell_w == 0.0 {
+                let (w, h) = render::measure_cell(&obj_upcast(self), &inner.font.clone());
+                inner.cell_w = w;
+                inner.cell_h = h;
+            }
+        }
+
+        /// Absolute line of viewport row 0 given current scroll.
+        fn viewport_top(&self, inner: &Inner) -> usize {
+            let total = inner.term.total_lines();
+            let rows = inner.term.rows();
+            let scroll = inner.scroll_offset.min(inner.term.history_size());
+            total.saturating_sub(rows + scroll)
+        }
+
+        fn point_to_offset(&self, x: f64, y: f64) -> usize {
+            let mut inner = self.inner.borrow_mut();
+            if inner.cell_w == 0.0 {
+                let (w, h) = render::measure_cell(&obj_upcast(self), &inner.font.clone());
+                inner.cell_w = w;
+                inner.cell_h = h;
+            }
+            let col = (x.max(0.0) / inner.cell_w) as usize;
+            let row = (y.max(0.0) / inner.cell_h) as usize;
+            let top = self.viewport_top(&inner);
+            let abs_line = (top + row).min(inner.term.total_lines().saturating_sub(1));
+            inner
+                .term
+                .char_offset(abs_line, col.min(inner.term.columns()))
+        }
+
+        fn offset_to_point(&self, offset: u32) -> Option<(f64, f64)> {
+            let inner = self.inner.borrow();
+            let (abs_line, col) = inner.term.position_of_offset(offset as usize);
+            let top = self.viewport_top(&inner);
+            if abs_line < top || abs_line >= top + inner.term.rows() {
+                return None;
+            }
+            let row = abs_line - top;
+            Some((col as f64 * inner.cell_w, row as f64 * inner.cell_h))
+        }
+
+        fn selected_text(&self) -> Option<String> {
+            let mut inner = self.inner.borrow_mut();
+            let (s, e) = inner.selection?;
+            if s == e {
+                return None;
+            }
+            let text = inner.text();
+            Some(accessibility::slice_chars(&text, s as u32, e as u32))
+        }
+
+        fn copy_selection(&self) {
+            if let Some(text) = self.selected_text() {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&text);
+                }
+            }
+        }
+
+        fn paste_clipboard(&self) {
+            let Some(display) = gdk::Display::default() else {
+                return;
+            };
+            let clipboard = display.clipboard();
+            let obj = self.obj().clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok(Some(text)) = clipboard.read_text_future().await {
+                    let inner = obj.imp().inner.borrow();
+                    let bracketed = inner.term.bracketed_paste();
+                    let session_alive = inner.session.is_some();
+                    drop(inner);
+                    if !session_alive {
+                        return;
+                    }
+                    let mut payload = String::with_capacity(text.len() + 16);
+                    if bracketed {
+                        payload.push_str("\x1b[200~");
+                    }
+                    // Bare paste: newlines become carriage returns.
+                    for ch in text.chars() {
+                        if ch == '\n' {
+                            payload.push('\r');
+                        } else if ch != '\r' {
+                            payload.push(ch);
+                        }
+                    }
+                    let mut payload = payload.into_bytes();
+                    if bracketed {
+                        payload.extend_from_slice(b"\x1b[201~");
+                    }
+                    obj.imp().write_input(&payload);
+                }
+            });
+        }
+
+        fn handle_key(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+            if debug_enabled() {
+                eprintln!(
+                    "[pibble] key {key:?} mods={modifiers:?} focus={}",
+                    self.obj().has_focus()
+                );
+            }
+            let Some(action) = translate(key, modifiers) else {
+                return false;
+            };
+            match action {
+                KeyAction::Input(bytes) => self.write_input(&bytes),
+                KeyAction::CopySelection => self.copy_selection(),
+                KeyAction::PasteClipboard => self.paste_clipboard(),
+                KeyAction::ScrollLines(d) => self.scroll_lines(d),
+            }
+            true
+        }
+    }
+
+    fn obj_upcast(w: &TerminalWidgetImp) -> gtk4::Widget {
+        w.obj().clone().upcast::<gtk4::Widget>()
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for TerminalWidgetImp {
+        const NAME: &'static str = "PibbleTerminalWidget";
+        type Type = super::TerminalWidget;
+        type ParentType = gtk4::Widget;
+        type Interfaces = (gtk4::AccessibleText,);
+
+        fn new() -> Self {
+            TerminalWidgetImp {
+                inner: RefCell::new(Inner {
+                    config: Config::default(),
+                    term: TerminalState::new(80, 24, 20_000),
+                    session: None,
+                    scroll_offset: 0,
+                    selection: None,
+                    drag_anchor: None,
+                    cell_w: 0.0,
+                    cell_h: 0.0,
+                    font: pango::FontDescription::from_string("Monospace 11"),
+                    exited: false,
+                    text_cache: None,
+                }),
+            }
+        }
+    }
+
+    impl ObjectImpl for TerminalWidgetImp {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_can_focus(true);
+            obj.set_focusable(true);
+            {
+                let weak = obj.downgrade();
+                obj.connect_realize(move |_| {
+                    if let Some(w) = weak.upgrade() {
+                        w.grab_focus();
+                    }
+                });
+            }
+            obj.set_accessible_role(gtk4::AccessibleRole::Terminal);
+            obj.update_property(&[gtk4::accessible::Property::Label("Pibble terminal")]);
+
+            // Keyboard.
+            let keys = EventControllerKey::new();
+            let weak = obj.downgrade();
+            keys.connect_key_pressed(move |_, keyval, _keycode, modifiers| {
+                let Some(w) = weak.upgrade() else {
+                    return glib::Propagation::Stop;
+                };
+                if w.imp().handle_key(keyval, modifiers) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            obj.add_controller(keys);
+
+            // Mouse selection: press anchors, drag extends, release keeps it.
+            let clicks = GestureClick::new();
+            clicks.set_button(1);
+            {
+                let weak = obj.downgrade();
+                clicks.connect_pressed(move |_, n_press, x, y| {
+                    let Some(w) = weak.upgrade() else { return };
+                    w.grab_focus();
+                    let offset = w.imp().point_to_offset(x, y);
+                    let mut inner = w.imp().inner.borrow_mut();
+                    inner.drag_anchor = Some(offset);
+                    if n_press == 2 {
+                        // Double-click: select word at point.
+                        let text = inner.text();
+                        let (s, e, _) =
+                            accessibility::contents_at(&text, offset as u32, Granularity::Word);
+                        inner.selection = Some((s as usize, e as usize));
+                    } else {
+                        inner.selection = Some((offset, offset));
+                    }
+                    drop(inner);
+                    w.queue_draw();
+                });
+            }
+            obj.add_controller(clicks);
+
+            let drag = GestureDrag::new();
+            drag.set_button(1);
+            {
+                let weak = obj.downgrade();
+                drag.connect_drag_begin(move |_, x, y| {
+                    let Some(w) = weak.upgrade() else { return };
+                    w.grab_focus();
+                    let offset = w.imp().point_to_offset(x, y);
+                    let mut inner = w.imp().inner.borrow_mut();
+                    if inner.drag_anchor.is_none() {
+                        inner.drag_anchor = Some(offset);
+                    }
+                    drop(inner);
+                    w.queue_draw();
+                });
+            }
+            {
+                let weak = obj.downgrade();
+                drag.connect_drag_update(move |_, x, y| {
+                    let Some(w) = weak.upgrade() else { return };
+                    let offset = w.imp().point_to_offset(x, y);
+                    let mut inner = w.imp().inner.borrow_mut();
+                    if let Some(anchor) = inner.drag_anchor {
+                        inner.selection = Some((anchor.min(offset), anchor.max(offset)));
+                    }
+                    drop(inner);
+                    w.queue_draw();
+                    if let Ok(at) = w.clone().dynamic_cast::<gtk4::AccessibleText>() {
+                        at.update_selection_bound();
+                    }
+                });
+            }
+            {
+                let weak = obj.downgrade();
+                drag.connect_drag_end(move |_, _, _| {
+                    if let Some(w) = weak.upgrade() {
+                        w.imp().inner.borrow_mut().drag_anchor = None;
+                        if let Ok(at) = w.clone().dynamic_cast::<gtk4::AccessibleText>() {
+                            at.update_selection_bound();
+                        }
+                    }
+                });
+            }
+            obj.add_controller(drag);
+
+            // Wheel scrolling through scrollback.
+            let scroll = EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            let weak = obj.downgrade();
+            scroll.connect_scroll(move |_, _dx, dy| {
+                let Some(w) = weak.upgrade() else {
+                    return glib::Propagation::Stop;
+                };
+                let lines = if dy < 0.0 {
+                    -3
+                } else if dy > 0.0 {
+                    3
+                } else {
+                    0
+                };
+                if lines != 0 {
+                    w.imp().scroll_lines(lines);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            obj.add_controller(scroll);
+        }
+    }
+
+    impl WidgetImpl for TerminalWidgetImp {
+        fn snapshot(&self, gtk_snapshot: &gtk4::Snapshot) {
+            self.ensure_metrics();
+            // Fill the whole allocation first so leftover pixels (allocation not
+            // a whole number of cells) show the theme background, not the
+            // window's default background.
+            {
+                let obj = self.obj();
+                let w = obj.width() as f32;
+                let h = obj.height() as f32;
+                if w > 0.0 && h > 0.0 {
+                    let (r, g, b) = crate::terminal::DEFAULT_BG.to_f32();
+                    gtk_snapshot.append_color(
+                        &gdk::RGBA::new(r, g, b, 1.0),
+                        &graphene::Rect::new(0.0, 0.0, w, h),
+                    );
+                }
+            }
+            let inner = self.inner.borrow();
+            let snap = inner.term.snapshot(inner.scroll_offset);
+            render::paint(
+                gtk_snapshot,
+                &obj_upcast(self),
+                &snap,
+                &inner.font,
+                inner.cell_w,
+                inner.cell_h,
+                inner.selection,
+                inner.exited,
+            );
+        }
+
+        fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            self.ensure_metrics();
+            let inner = self.inner.borrow();
+            let (cols, rows) = (inner.term.columns(), inner.term.rows());
+            let w = (cols as f64 * inner.cell_w) as i32;
+            let h = (rows as f64 * inner.cell_h) as i32;
+            match orientation {
+                gtk4::Orientation::Horizontal => (w, w, -1, -1),
+                gtk4::Orientation::Vertical => (h, h, -1, -1),
+                _ => (w, w, h, h),
+            }
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            self.parent_size_allocate(width, height, _baseline);
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            self.ensure_metrics();
+            let (cols, rows, changed) = {
+                let mut inner = self.inner.borrow_mut();
+                if inner.cell_w == 0.0 {
+                    return;
+                }
+                let cols = ((width as f64 / inner.cell_w) as u16).max(1);
+                let rows = ((height as f64 / inner.cell_h) as u16).max(1);
+                let changed =
+                    cols as usize != inner.term.columns() || rows as usize != inner.term.rows();
+                if changed {
+                    inner.term.resize(cols, rows);
+                    let max_scroll = inner.term.history_size();
+                    if inner.scroll_offset > max_scroll {
+                        inner.scroll_offset = max_scroll;
+                    }
+                    inner.invalidate_text();
+                }
+                (cols, rows, changed)
+            };
+            if changed {
+                let inner = self.inner.borrow();
+                if let Some(session) = inner.session.as_ref() {
+                    session.resize(cols, rows);
+                }
+            }
+        }
+    }
+
+    impl AccessibleTextImpl for TerminalWidgetImp {
+        fn contents(&self, start: u32, end: u32) -> Option<glib::Bytes> {
+            let mut inner = self.inner.borrow_mut();
+            let text = inner.text();
+            let slice = accessibility::slice_chars(&text, start, end);
+            Some(glib::Bytes::from_owned(slice.into_bytes()))
+        }
+
+        fn contents_at(
+            &self,
+            offset: u32,
+            granularity: gtk4::AccessibleTextGranularity,
+        ) -> Option<(u32, u32, glib::Bytes)> {
+            let g = match granularity {
+                gtk4::AccessibleTextGranularity::Character => Granularity::Char,
+                gtk4::AccessibleTextGranularity::Word => Granularity::Word,
+                gtk4::AccessibleTextGranularity::Line => Granularity::Line,
+                gtk4::AccessibleTextGranularity::Paragraph => Granularity::Paragraph,
+                gtk4::AccessibleTextGranularity::Sentence => Granularity::Sentence,
+                _ => Granularity::Char,
+            };
+            let mut inner = self.inner.borrow_mut();
+            let text = inner.text();
+            let (s, e, sub) = accessibility::contents_at(&text, offset, g);
+            Some((s, e, glib::Bytes::from_owned(sub.into_bytes())))
+        }
+
+        fn caret_position(&self) -> u32 {
+            self.inner.borrow().term.caret_offset()
+        }
+
+        fn selection(&self) -> Vec<AccessibleTextRange> {
+            match self.inner.borrow().selection {
+                Some((s, e)) if e > s => {
+                    vec![AccessibleTextRange::new(s, e - s)]
+                }
+                _ => Vec::new(),
+            }
+        }
+
+        fn extents(&self, start: u32, end: u32) -> Option<graphene::Rect> {
+            self.ensure_metrics();
+            let (x1, y1) = self.offset_to_point(start)?;
+            let (x2, y2) = self.offset_to_point(end).unwrap_or((x1, y1));
+            let cell_h = self.inner.borrow().cell_h;
+            Some(graphene::Rect::new(
+                x1.min(x2) as f32,
+                y1.min(y2) as f32,
+                (x2 - x1).abs().max(1.0) as f32,
+                cell_h.max(y2 - y1).max(1.0) as f32,
+            ))
+        }
+
+        fn offset(&self, point: &graphene::Point) -> Option<u32> {
+            Some(self.point_to_offset(point.x() as f64, point.y() as f64) as u32)
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct TerminalWidget(ObjectSubclass<imp::TerminalWidgetImp>)
+        @extends gtk4::Widget, gtk4::AccessibleText, gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+impl Default for TerminalWidget {
+    fn default() -> Self {
+        glib::Object::new()
+    }
+}
+
+impl TerminalWidget {
+    pub fn configure(&self, config: Config) {
+        self.imp().configure(config)
+    }
+    pub fn start(&self) {
+        self.imp().start()
+    }
+    pub fn terminate(&self) {
+        self.imp().terminate()
+    }
+}

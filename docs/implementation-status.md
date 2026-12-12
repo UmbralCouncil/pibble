@@ -1,0 +1,16 @@
+# Pibble implementation status
+
+Updated 2026-12-11.
+
+| Area | Status | Evidence |
+| --- | --- | --- |
+| Phase 0 repository assessment and architecture proposal | Drafted | [Phase 0 architecture](phase-0-architecture.md) |
+| GTK/Orca accessibility feasibility spike | Partial acceptance in Wayland session | Orca focused, spoke text/output/history, and followed second-pane focus; combined keyboard review and selection text remain untested |
+| Renderer benchmark spike | CPU snapshot and paint interval baselines | Cairo/GL/Vulkan, scrolling, Unicode, textures, four panes; no presentation timestamps or real GPU latency |
+| Terminal engine and PTY spike | Basic state, Bash/Zsh PTY, Unicode and bounded history passed | `nix build .#default` and `./result/bin/pibble-terminal-spike`; Fish, job control and ZWJ cluster handling unresolved |
+| Phase 1 application foundation | Implemented (single-window terminal) | Root crate (`src/…`); `nix build .#default` builds `./result/bin/pibble`; GUI smoke-tested under Xvfb; AT-SPI text/caret verified via pyatspi. See [Phase 1 record](phase-1.md). Orca acceptance gate still open. |
+| Phases 2–7 | Not started | Renderer productionisation, full a11y, multiplexing, search/blocks, packaging per architecture doc |
+
+See the [Phase 0.7 validation record](phase-0.7-validation.md) for Phase 0 evidence and the [Phase 1 record](phase-1.md) for Phase 1 scope, verification, and limitations.
+
+Phase 1 is the first production application code; Phases 2–7 are not started. Spike results do not substitute for end-to-end integration tests.

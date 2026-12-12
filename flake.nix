@@ -1,0 +1,75 @@
+{
+  description = "Pibble: an accessibility-first Linux terminal emulator";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      gtkInputs = pkgs: with pkgs; [
+        gtk4
+        glib
+        pango
+        cairo
+        gdk-pixbuf
+        graphene
+        at-spi2-core
+      ];
+    in {
+      packages = forAllSystems (pkgs: {
+        # Phase 1 application (default).
+        default = pkgs.rustPlatform.buildRustPackage {
+          pname = "pibble";
+          version = "0.1.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = with pkgs; [ pkg-config ];
+          buildInputs = gtkInputs pkgs;
+          meta.mainProgram = "pibble";
+        };
+
+        # Phase 0 terminal-state spike, retained unchanged for reference.
+        terminal-spike = pkgs.rustPlatform.buildRustPackage {
+          pname = "pibble-terminal-spike";
+          version = "0.0.0";
+          src = ./spikes/terminal;
+          cargoLock.lockFile = ./spikes/terminal/Cargo.lock;
+        };
+      });
+
+      checks = forAllSystems (pkgs: {
+        # Building the package as a check proves the locked crate set builds
+        # reproducibly; unit/integration tests run in its check phase.
+        pibble = self.packages.${pkgs.system}.default;
+      });
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          shellHook = ''
+            export GI_TYPELIB_PATH="${pkgs.at-spi2-core}/lib/girepository-1.0:${pkgs.gobject-introspection}/lib/girepository-1.0''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+          '';
+          packages = with pkgs; [
+            cargo
+            rustc
+            rustfmt
+            clippy
+            pkg-config
+            gtk4
+            glib
+            pango
+            cairo
+            gdk-pixbuf
+            at-spi2-core
+            orca
+            xdotool
+            openbox
+            xorg-server
+            xprop
+            dbus
+            (python3.withPackages (ps: [ ps.pyatspi ps.pygobject3 ]))
+          ];
+        };
+      });
+    };
+}
