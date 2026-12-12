@@ -996,10 +996,14 @@ pub mod imp {
                 let Some(w) = weak.upgrade() else {
                     return glib::Propagation::Stop;
                 };
+                // GTK dy<0 is wheel-up (toward older scrollback => larger
+                // offset); dy>0 is wheel-down (toward the live bottom).
+                // (Previously inverted: wheel-up saturated at the bottom
+                // and appeared completely dead.)
                 let lines = if dy < 0.0 {
-                    -3
-                } else if dy > 0.0 {
                     3
+                } else if dy > 0.0 {
+                    -3
                 } else {
                     0
                 };
