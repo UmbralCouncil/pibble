@@ -24,7 +24,7 @@
           version = "0.1.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = with pkgs; [ pkg-config ];
+          nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
           buildInputs = gtkInputs pkgs;
           postInstall = ''
             install -Dm644 assets/org.pibble.Pibble.desktop "$out/share/applications/org.pibble.Pibble.desktop"

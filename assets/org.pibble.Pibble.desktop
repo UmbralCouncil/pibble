@@ -5,4 +5,6 @@ Comment=Accessibility-first terminal emulator
 Exec=pibble
 Icon=org.pibble.Pibble
 Terminal=false
+StartupWMClass=org.pibble.Pibble
+Keywords=terminal;shell;console;
 Categories=System;TerminalEmulator;
