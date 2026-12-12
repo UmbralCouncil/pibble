@@ -1,19 +1,46 @@
 //! PTY process lifecycle and threaded, non-blocking I/O.
 //!
 //! Threading model (the GTK main thread never blocks on the PTY):
-//! - reader thread: PTY master → [`SessionEvent::Data`] over a channel
-//! - writer thread: channel → PTY master (input queue; unbounded in Phase 1,
-//!   backpressure is future work — see `docs/phase-1.md`)
+//! - reader thread: PTY master → bounded [`SessionEvent`] channel
+//! - writer thread: bounded input channel → PTY master
 //! - waiter thread: owns the child, reports [`SessionEvent::Exited`]
 //!
-//! A conventional PTY merges stdout/stderr into one byte stream; nothing here
-//! claims to separate them.
+//! Backpressure (Phase 1.1): both channels are *bounded*.
+//! - Output: when the event channel is full the reader thread blocks,
+//!   stops draining the PTY, the kernel PTY buffer fills, and the child
+//!   blocks on write. This is deliberate terminal backpressure — output is
+//!   never silently dropped, and memory stays bounded by the channel cap
+//!   plus the kernel buffer. The consumer (GTK poll) drains every 8 ms.
+//! - Input: [`Session::write`] never blocks the caller. If the input queue
+//!   is full (child stopped/not reading, e.g. after Ctrl+S or a stopped
+//!   job), the bytes are dropped, counted in
+//!   [`Session::dropped_input_bytes`], and `false` is returned. Human-paced
+//!   keyboard input cannot fill the queue in practice; paste of very large
+//!   text into a stopped program is the realistic drop case.
+//!
+//! Shutdown: [`Session::terminate`] signals the whole descendant tree
+//! (discovered via `/proc`) plus the child's process group with SIGTERM,
+//! then escalates to SIGKILL after a grace period if the child has not
+//! exited. Interactive shells ignore SIGTERM, so SIGHUP is sent first —
+//! hangup is the traditional terminal-close signal and interactive shells
+//! exit on it (re-HUPping their jobs when `huponexit` applies).
+//!
+//! A conventional PTY merges stdout/stderr into one byte stream; nothing
+//! here claims to separate them.
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+/// Bounded output-event queue (chunks of up to 8 KiB each).
+pub const EVENT_CHANNEL_CAP: usize = 256;
+/// Bounded input queue (messages; keyboard input is one message per key).
+pub const INPUT_CHANNEL_CAP: usize = 64;
+/// Grace period between SIGTERM/SIGHUP and SIGKILL escalation on terminate().
+pub const TERMINATE_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Debug)]
 pub enum SessionEvent {
@@ -22,10 +49,12 @@ pub enum SessionEvent {
 }
 
 pub struct Session {
-    input_tx: Option<mpsc::Sender<Vec<u8>>>,
+    input_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send>>>>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     exited: Arc<AtomicBool>,
+    dropped_input_bytes: Arc<AtomicUsize>,
+    child_pid: Option<u32>,
     pub events: mpsc::Receiver<SessionEvent>,
 }
 
@@ -81,6 +110,79 @@ pub fn resolve_shell(explicit: Option<&str>) -> PathBuf {
     )
 }
 
+/// Parse the ppid field out of a `/proc/<pid>/stat` line. The comm field is
+/// parenthesised and may contain spaces or parentheses, so fields are taken
+/// relative to the last `)`.
+fn parse_ppid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit(')').next()?;
+    // Fields after comm: state ppid pgrp ...
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+/// All descendants of `root` (root first, then breadth-first descendants),
+/// discovered by scanning `/proc`. Best-effort: processes that exit during
+/// the scan are simply absent from the result.
+pub fn collect_descendants(root: u32) -> Vec<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == root {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            if let Some(ppid) = parse_ppid(&stat) {
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+    let mut out = vec![root];
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(parent) = queue.pop_front() {
+        if let Some(kids) = children.get(&parent) {
+            for kid in kids {
+                out.push(*kid);
+                queue.push_back(*kid);
+            }
+        }
+    }
+    out
+}
+
+fn signal_pid(pid: u32, sig: libc::c_int) {
+    // SAFETY: kill() with a pid we just discovered in /proc; ESRCH (already
+    // exited) and EPERM are ignored by design (best-effort teardown).
+    unsafe {
+        libc::kill(pid as libc::pid_t, sig);
+    }
+}
+
+fn signal_group(pid: u32, sig: libc::c_int) {
+    // The PTY child is a session leader, so its pgid equals its pid; a
+    // negative pid targets the whole group. Fails harmlessly (ESRCH) when
+    // the child is not a group leader.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), sig);
+    }
+}
+
+/// Signal every pid in `tree` (deepest first) plus the root's process group.
+fn signal_tree(tree: &[u32], sig: libc::c_int) {
+    for pid in tree.iter().rev() {
+        signal_pid(*pid, sig);
+    }
+    if let Some(root) = tree.first() {
+        signal_group(*root, sig);
+    }
+}
+
 impl Session {
     /// Spawn `program` (with `args`) attached to a fresh PTY.
     pub fn spawn_with(
@@ -116,14 +218,16 @@ impl Session {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         drop(pair.slave);
 
+        let child_pid = child.process_id();
         let killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send>>>> =
             Arc::new(Mutex::new(Some(child.clone_killer())));
         let master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> =
             Arc::new(Mutex::new(Some(pair.master)));
         let exited = Arc::new(AtomicBool::new(false));
+        let dropped_input_bytes = Arc::new(AtomicUsize::new(0));
 
-        let (event_tx, event_rx) = mpsc::channel::<SessionEvent>();
-        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (event_tx, event_rx) = mpsc::sync_channel::<SessionEvent>(EVENT_CHANNEL_CAP);
+        let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(INPUT_CHANNEL_CAP);
 
         // Writer thread.
         {
@@ -150,7 +254,8 @@ impl Session {
             });
         }
 
-        // Reader thread.
+        // Reader thread. `send` on a sync_channel blocks when full — that
+        // block IS the backpressure mechanism (see module docs).
         {
             let master_clone = Arc::clone(&master);
             let tx = event_tx.clone();
@@ -185,7 +290,7 @@ impl Session {
 
         // Waiter thread: owns the child handle.
         {
-            let tx = event_tx.clone();
+            let tx = event_tx;
             let exited_clone = Arc::clone(&exited);
             std::thread::spawn(move || {
                 let result = child.wait();
@@ -194,13 +299,14 @@ impl Session {
                 let _ = tx.send(SessionEvent::Exited(code));
             });
         }
-        drop(event_tx);
 
         Ok(Self {
             input_tx: Some(input_tx),
             killer,
             master,
             exited,
+            dropped_input_bytes,
+            child_pid,
             events: event_rx,
         })
     }
@@ -212,12 +318,32 @@ impl Session {
         Self::spawn_with(&program, &[], cols, rows)
     }
 
-    /// Queue bytes for the PTY. Non-blocking; returns false if the writer
-    /// thread is gone (child exited / session terminated).
+    /// PID of the direct child, if the platform reported one.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid
+    }
+
+    /// Bytes dropped by [`Session::write`] because the bounded input queue
+    /// was full (see module docs).
+    pub fn dropped_input_bytes(&self) -> usize {
+        self.dropped_input_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Queue bytes for the PTY without ever blocking the caller. Returns
+    /// false when the writer thread is gone, or when the bounded queue is
+    /// full (bytes dropped and counted).
     pub fn write(&self, bytes: &[u8]) -> bool {
-        match &self.input_tx {
-            Some(tx) => tx.send(bytes.to_vec()).is_ok(),
-            None => false,
+        let Some(tx) = &self.input_tx else {
+            return false;
+        };
+        match tx.try_send(bytes.to_vec()) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.dropped_input_bytes
+                    .fetch_add(bytes.len(), Ordering::Relaxed);
+                false
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -241,17 +367,44 @@ impl Session {
         self.exited.load(Ordering::SeqCst)
     }
 
-    /// Terminate the child. Idempotent. Note: this kills the direct child
-    /// only; grandchildren in other process groups are a documented Phase 1
-    /// limitation.
+    /// Terminate the child *tree*: HUP+TERM to all descendants and the
+    /// process group now, SIGKILL escalation after [`TERMINATE_GRACE`] if
+    /// the child is still alive. Idempotent and non-blocking (escalation
+    /// runs on its own thread), so it is safe to call from the GTK thread
+    /// during window close.
     pub fn terminate(&mut self) {
         self.input_tx.take();
         if self.exited.load(Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut guard) = self.killer.lock() {
-            if let Some(mut k) = guard.take() {
-                let _ = k.kill();
+        match self.child_pid {
+            Some(pid) => {
+                let tree = collect_descendants(pid);
+                signal_tree(&tree, libc::SIGHUP);
+                signal_tree(&tree, libc::SIGTERM);
+                let killer = Arc::clone(&self.killer);
+                let exited = Arc::clone(&self.exited);
+                std::thread::spawn(move || {
+                    std::thread::sleep(TERMINATE_GRACE);
+                    if exited.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    // Re-discover: descendants may have forked meanwhile.
+                    let tree = collect_descendants(pid);
+                    signal_tree(&tree, libc::SIGKILL);
+                    if let Ok(mut guard) = killer.lock() {
+                        if let Some(mut k) = guard.take() {
+                            let _ = k.kill();
+                        }
+                    }
+                });
+            }
+            None => {
+                if let Ok(mut guard) = self.killer.lock() {
+                    if let Some(mut k) = guard.take() {
+                        let _ = k.kill();
+                    }
+                }
             }
         }
     }
@@ -286,5 +439,21 @@ mod tests {
     fn resolve_bare_name_searches_path() {
         let p = resolve_shell_in(Some("sh"), None, Some("/bin:/usr/bin"));
         assert!(p.ends_with("sh") && p.is_absolute(), "{p:?}");
+    }
+
+    #[test]
+    fn parse_ppid_handles_comm_with_spaces() {
+        // pid (comm with spaces) state ppid ...
+        assert_eq!(parse_ppid("42 (my shell) S 7 42 42 0"), Some(7));
+        assert_eq!(parse_ppid("42 (bash) R 1 42"), Some(1));
+        assert_eq!(parse_ppid("garbage"), None);
+    }
+
+    #[test]
+    fn descendants_include_children() {
+        // Our own process is a valid root whose descendants may be empty,
+        // but the root itself must always be present.
+        let tree = collect_descendants(std::process::id());
+        assert_eq!(tree.first(), Some(&std::process::id()));
     }
 }

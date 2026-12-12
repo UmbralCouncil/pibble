@@ -75,7 +75,12 @@ shell process ⇄ PTY (portable-pty)
   similar widget, but a full Orca keyboard workflow (focus speech, line/
   word review, selection review, braille) against this widget has not been
   run. This remains the Phase 3 acceptance gate from the architecture doc.
-- **No shaped-run caching.** Every frame re-shapes every row with Pango.
+- **Device replies/title/bell (fixed in engine Stage 1, see
+  `engine-stage-1.md`):** cursor-position/DA/DECRQM replies now flow back
+  to the PTY, OSC titles reach the window. Colour/size *queries* are
+  surfaced as events but not yet answered; OSC 52 clipboard store/load is
+  denied by default pending a consent policy; bell is log-only.
+- **No shaped-run caching (layout cache added in paused Phase 1.1 work).** Every frame re-shapes every row with Pango.
   Phase 0 measured ~0.65 ms snapshot construction for 40 simple rows and
   ~4 ms for Unicode-heavy rows; caching keyed by style/text is future work
   gated on real presentation measurements (none exist yet).

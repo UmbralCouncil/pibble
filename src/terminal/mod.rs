@@ -9,13 +9,14 @@
 //! `GtkAccessibleText` character offsets) and wide-spacer filler cells
 //! contribute no characters to the text projection.
 
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{test::TermSize, Config, Term, TermMode};
+use alacritty_terminal::term::{test::TermSize, ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb as TermRgb, StdSyncHandler};
+use std::sync::{Arc, Mutex};
 
 /// An sRGB color resolved to concrete bytes (theme/indexed colors resolved).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,10 +152,200 @@ pub struct Snapshot {
     pub scroll_offset: usize,
 }
 
+/// Which clipboard an OSC 52 sequence targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardKind {
+    Clipboard,
+    Selection,
+}
+
+/// Formatter carried by a clipboard-load request: given the clipboard text,
+/// produces the bytes to write back to the PTY. Retained so a future
+/// allow-policy can honour the request without engine involvement.
+pub struct ClipboardFormatter(pub Arc<dyn Fn(&str) -> String + Send + Sync + 'static>);
+impl std::fmt::Debug for ClipboardFormatter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClipboardFormatter(..)")
+    }
+}
+impl ClipboardFormatter {
+    pub fn call(&self, text: &str) -> String {
+        (self.0)(text)
+    }
+}
+
+/// Formatter carried by a colour query (OSC 4/10/11/12 replies).
+pub struct ColorFormatter(pub Arc<dyn Fn(Rgb) -> String + Send + Sync + 'static>);
+impl std::fmt::Debug for ColorFormatter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ColorFormatter(..)")
+    }
+}
+impl ColorFormatter {
+    pub fn call(&self, rgb: Rgb) -> String {
+        (self.0)(rgb)
+    }
+}
+
+/// Pixel size snapshot supplied to a text-area-size reply formatter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextAreaSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width_px: u16,
+    pub cell_height_px: u16,
+}
+
+/// Formatter carried by a text-area-size request (XTWINOPS 14 reply).
+pub struct TextAreaSizeFormatter(pub Arc<dyn Fn(TextAreaSize) -> String + Send + Sync + 'static>);
+impl std::fmt::Debug for TextAreaSizeFormatter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextAreaSizeFormatter(..)")
+    }
+}
+impl TextAreaSizeFormatter {
+    pub fn call(&self, size: TextAreaSize) -> String {
+        (self.0)(size)
+    }
+}
+
+/// Side-effect events emitted by the terminal engine while parsing.
+///
+/// Ownership (Stage 1 pipeline): the *engine* decides an event occurred;
+/// `TerminalState::feed` collects and returns them; the *widget* applies
+/// policy (PTY write-back, window title, clipboard deny-by-default, bell
+/// log); the *PTY layer* only transports bytes. The engine never touches
+/// GTK, the clipboard, or the PTY directly.
+#[derive(Debug)]
+pub enum EngineEvent {
+    /// Bytes the application must write back to the PTY (CPR, DA, mode and
+    /// colour replies). Dropping these breaks apps that query the terminal.
+    PtyWrite(Vec<u8>),
+    /// OSC 0/2 window title.
+    Title(String),
+    /// Title reset requested.
+    ResetTitle,
+    /// BEL received.
+    Bell,
+    /// OSC 52 store request (application wants to set our clipboard).
+    ClipboardStore { kind: ClipboardKind, text: String },
+    /// OSC 52 load request (application wants clipboard contents written
+    /// back via `format`).
+    ClipboardLoad {
+        kind: ClipboardKind,
+        format: ClipboardFormatter,
+    },
+    /// Colour query reply formatter (OSC 4/10/11/12).
+    ColorRequest {
+        index: usize,
+        format: ColorFormatter,
+    },
+    /// Text-area-size reply formatter (XTWINOPS 14).
+    TextAreaSizeRequest { format: TextAreaSizeFormatter },
+    /// Cursor blink state changed (informational).
+    CursorBlinkingChange,
+    /// Mouse cursor shape may need updating (informational).
+    MouseCursorDirty,
+    /// New content available (informational; polling already covers us).
+    Wakeup,
+    /// Engine requested shutdown.
+    Exit,
+    /// Child process exited (from engines that track it; ours does not
+    /// currently emit this — the PTY waiter owns child lifecycle).
+    ChildExit(Option<i32>),
+}
+
+fn map_clipboard_kind(kind: ClipboardType) -> ClipboardKind {
+    match kind {
+        ClipboardType::Clipboard => ClipboardKind::Clipboard,
+        ClipboardType::Selection => ClipboardKind::Selection,
+    }
+}
+
+/// Shared collecting listener cloned into the `Term`. `feed()` drains it.
+#[derive(Clone, Default)]
+struct CollectingListener {
+    events: Arc<Mutex<Vec<EngineEvent>>>,
+}
+
+impl EventListener for CollectingListener {
+    fn send_event(&self, event: TermEvent) {
+        let mapped = match event {
+            TermEvent::MouseCursorDirty => EngineEvent::MouseCursorDirty,
+            TermEvent::Title(title) => EngineEvent::Title(title),
+            TermEvent::ResetTitle => EngineEvent::ResetTitle,
+            TermEvent::ClipboardStore(kind, text) => EngineEvent::ClipboardStore {
+                kind: map_clipboard_kind(kind),
+                text,
+            },
+            TermEvent::ClipboardLoad(kind, format) => EngineEvent::ClipboardLoad {
+                kind: map_clipboard_kind(kind),
+                format: ClipboardFormatter(format),
+            },
+            TermEvent::ColorRequest(index, format) => EngineEvent::ColorRequest {
+                index,
+                format: ColorFormatter(Arc::new(move |rgb: Rgb| {
+                    format(TermRgb {
+                        r: rgb.0,
+                        g: rgb.1,
+                        b: rgb.2,
+                    })
+                })),
+            },
+            TermEvent::PtyWrite(text) => EngineEvent::PtyWrite(text.into_bytes()),
+            TermEvent::TextAreaSizeRequest(format) => EngineEvent::TextAreaSizeRequest {
+                format: TextAreaSizeFormatter(Arc::new(move |size: TextAreaSize| {
+                    format(WindowSize {
+                        num_lines: size.rows,
+                        num_cols: size.cols,
+                        cell_width: size.cell_width_px,
+                        cell_height: size.cell_height_px,
+                    })
+                })),
+            },
+            TermEvent::CursorBlinkingChange => EngineEvent::CursorBlinkingChange,
+            TermEvent::Wakeup => EngineEvent::Wakeup,
+            TermEvent::Bell => EngineEvent::Bell,
+            TermEvent::Exit => EngineEvent::Exit,
+            TermEvent::ChildExit(status) => EngineEvent::ChildExit(status.code()),
+        };
+        self.events.lock().unwrap().push(mapped);
+    }
+}
+
+/// The engine contract the rest of Pibble depends on. Stage 1: only the
+/// alacritty-backed implementation exists. Stage 2 (assessment §6) adds a
+/// Pibble-owned grid/model implementation behind this same trait; the
+/// widget, renderer, and accessibility layers must not change.
+pub trait TerminalEngine {
+    /// Feed PTY bytes; returns engine events (replies, title, ...) in order.
+    fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent>;
+    fn resize(&mut self, cols: u16, rows: u16);
+    fn columns(&self) -> usize;
+    fn rows(&self) -> usize;
+    fn history_size(&self) -> usize;
+    fn total_lines(&self) -> usize;
+    fn total_chars(&self) -> usize;
+    fn snapshot(&self, scroll_offset: usize) -> Snapshot;
+    fn all_text(&self) -> String;
+    fn line_text(&self, abs_line: usize) -> String;
+    fn line_char_len(&self, abs_line: usize) -> usize;
+    fn char_offset(&self, abs_line: usize, col: usize) -> usize;
+    fn position_of_offset(&self, offset: usize) -> (usize, usize);
+    fn caret_offset(&self) -> u32;
+    fn bracketed_paste(&self) -> bool;
+}
+
+/// Construct the current (alacritty-backed) engine as a trait object.
+pub fn new_alacritty_engine(cols: u16, rows: u16, scrollback: usize) -> Box<dyn TerminalEngine> {
+    Box::new(TerminalState::new(cols, rows, scrollback))
+}
+
 /// Logical terminal state. The single owner of the `Term` grid.
 pub struct TerminalState {
-    term: Term<VoidListener>,
+    term: Term<CollectingListener>,
     processor: Processor<StdSyncHandler>,
+    listener_events: Arc<Mutex<Vec<EngineEvent>>>,
 }
 
 impl TerminalState {
@@ -163,21 +354,29 @@ impl TerminalState {
             scrolling_history: scrollback,
             ..Default::default()
         };
+        let listener_events = Arc::new(Mutex::new(Vec::new()));
+        let listener = CollectingListener {
+            events: Arc::clone(&listener_events),
+        };
         let term = Term::new(
             config,
             &TermSize::new(cols as usize, rows as usize),
-            VoidListener,
+            listener,
         );
         Self {
             term,
             processor: Processor::new(),
+            listener_events,
         }
     }
 
     /// Feed raw PTY bytes through the VT parser. Bytes are untrusted input;
-    /// the parser handles malformed sequences by design.
-    pub fn feed(&mut self, bytes: &[u8]) {
+    /// the parser handles malformed sequences by design. Returns engine
+    /// events emitted while processing (device replies to write back to
+    /// the PTY, title/clipboard/bell notifications) in order.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent> {
         self.processor.advance(&mut self.term, bytes);
+        std::mem::take(&mut *self.listener_events.lock().unwrap())
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -281,6 +480,17 @@ impl TerminalState {
             out.push_str(&self.line_text(line));
         }
         out
+    }
+
+    /// Total number of characters in `all_text()` without building it.
+    /// Used by the widget's poll loop to compute accessible insert/remove
+    /// ranges without allocating the whole projection twice per batch.
+    pub fn total_chars(&self) -> usize {
+        let mut n = 0usize;
+        for line in 0..self.total_lines() {
+            n += self.line_char_len(line) + 1;
+        }
+        n.saturating_sub(1).max(0)
     }
 
     /// Character offset (in `all_text` coordinates) of the start of the cell
@@ -437,6 +647,54 @@ impl TerminalState {
             history_size: history,
             scroll_offset: scroll,
         }
+    }
+}
+
+impl TerminalEngine for TerminalState {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent> {
+        TerminalState::feed(self, bytes)
+    }
+    fn resize(&mut self, cols: u16, rows: u16) {
+        TerminalState::resize(self, cols, rows)
+    }
+    fn columns(&self) -> usize {
+        TerminalState::columns(self)
+    }
+    fn rows(&self) -> usize {
+        TerminalState::rows(self)
+    }
+    fn history_size(&self) -> usize {
+        TerminalState::history_size(self)
+    }
+    fn total_lines(&self) -> usize {
+        TerminalState::total_lines(self)
+    }
+    fn total_chars(&self) -> usize {
+        TerminalState::total_chars(self)
+    }
+    fn snapshot(&self, scroll_offset: usize) -> Snapshot {
+        TerminalState::snapshot(self, scroll_offset)
+    }
+    fn all_text(&self) -> String {
+        TerminalState::all_text(self)
+    }
+    fn line_text(&self, abs_line: usize) -> String {
+        TerminalState::line_text(self, abs_line)
+    }
+    fn line_char_len(&self, abs_line: usize) -> usize {
+        TerminalState::line_char_len(self, abs_line)
+    }
+    fn char_offset(&self, abs_line: usize, col: usize) -> usize {
+        TerminalState::char_offset(self, abs_line, col)
+    }
+    fn position_of_offset(&self, offset: usize) -> (usize, usize) {
+        TerminalState::position_of_offset(self, offset)
+    }
+    fn caret_offset(&self) -> u32 {
+        TerminalState::caret_offset(self)
+    }
+    fn bracketed_paste(&self) -> bool {
+        TerminalState::bracketed_paste(self)
     }
 }
 

@@ -11,7 +11,7 @@ use crate::app::keys::{translate, KeyAction};
 use crate::config::Config;
 use crate::pty::{Session, SessionEvent};
 use crate::render;
-use crate::terminal::TerminalState;
+use crate::terminal::{new_alacritty_engine, EngineEvent, TerminalEngine};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -29,7 +29,7 @@ pub(crate) fn debug_enabled() -> bool {
 
 struct Inner {
     config: Config,
-    term: TerminalState,
+    term: Box<dyn TerminalEngine>,
     session: Option<Session>,
     scroll_offset: usize,
     selection: Option<(usize, usize)>, // char offsets, start <= end
@@ -39,6 +39,7 @@ struct Inner {
     font: pango::FontDescription,
     exited: bool,
     text_cache: Option<String>,
+    layout_cache: render::LayoutCache,
 }
 
 impl Inner {
@@ -51,6 +52,15 @@ impl Inner {
         }
         self.text_cache.clone().unwrap()
     }
+    /// Borrow the cached text projection without cloning it (AT-SPI
+    /// contents calls slice out of the cache; cloning up to ~1 MB per call
+    /// under sustained output was pure waste).
+    fn with_text<R>(&mut self, f: impl FnOnce(&str) -> R) -> R {
+        if self.text_cache.is_none() {
+            self.text_cache = Some(self.term.all_text());
+        }
+        f(self.text_cache.as_deref().unwrap())
+    }
 }
 
 pub mod imp {
@@ -62,7 +72,7 @@ pub mod imp {
     impl TerminalWidgetImp {
         pub(super) fn configure(&self, config: Config) {
             let mut inner = self.inner.borrow_mut();
-            inner.term = TerminalState::new(config.columns, config.rows, config.scrollback);
+            inner.term = new_alacritty_engine(config.columns, config.rows, config.scrollback);
             inner.font = pango::FontDescription::from_string(&config.font);
             inner.config = config;
             inner.scroll_offset = 0;
@@ -85,7 +95,7 @@ pub mod imp {
                         let mut inner = self.inner.borrow_mut();
                         // Surface the failure in the terminal itself.
                         let msg = format!("[pibble: failed to spawn shell: {e}]\r\n");
-                        inner.term.feed(msg.as_bytes());
+                        let _events = inner.term.feed(msg.as_bytes());
                         inner.exited = true;
                         inner.invalidate_text();
                         return;
@@ -135,24 +145,23 @@ pub mod imp {
 
             let (old_len, old_caret) = {
                 let inner = self.inner.borrow();
-                (
-                    inner.term.all_text().chars().count(),
-                    inner.term.caret_offset(),
-                )
+                (inner.term.total_chars(), inner.term.caret_offset())
             };
+            let mut engine_events: Vec<EngineEvent> = Vec::new();
             {
                 let mut inner = self.inner.borrow_mut();
                 for d in &datas {
-                    inner.term.feed(d);
+                    engine_events.extend(inner.term.feed(d));
                 }
                 if inner.scroll_offset == 0 {
                     // Stay pinned to the live bottom while following output.
                 }
                 inner.invalidate_text();
             }
+            self.route_engine_events(engine_events);
             let new_len = {
                 let inner = self.inner.borrow();
-                inner.term.all_text().chars().count()
+                inner.term.total_chars()
             };
 
             let obj = self.obj();
@@ -182,6 +191,53 @@ pub mod imp {
                 );
             }
             obj.queue_draw();
+        }
+
+        /// Apply Stage 1 engine-event policy (see `docs/engine-stage-1.md`):
+        /// device replies go back to the PTY writer; title changes go to the
+        /// window; bell/clipboard/other events are logged under
+        /// `PIBBLE_DEBUG` and otherwise dropped by explicit policy —
+        /// clipboard *store/load* from applications is denied by default
+        /// pending a user-consent policy, never silently honoured.
+        fn route_engine_events(&self, events: Vec<EngineEvent>) {
+            let obj = self.obj();
+            for event in events {
+                match event {
+                    EngineEvent::PtyWrite(bytes) => {
+                        self.write_input(&bytes);
+                    }
+                    EngineEvent::Title(title) => {
+                        if let Some(window) =
+                            obj.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
+                        {
+                            // Upstream reports an empty OSC 0/2 as Title(""),
+                            // which is a reset in all but name.
+                            if title.is_empty() {
+                                window.set_title(Some("Pibble"));
+                            } else {
+                                window.set_title(Some(&title));
+                            }
+                        }
+                    }
+                    EngineEvent::ResetTitle => {
+                        if let Some(window) =
+                            obj.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
+                        {
+                            window.set_title(Some("Pibble"));
+                        }
+                    }
+                    EngineEvent::Bell => {
+                        if debug_enabled() {
+                            eprintln!("[pibble] bell (no audible bell yet)");
+                        }
+                    }
+                    other => {
+                        if debug_enabled() {
+                            eprintln!("[pibble] engine event dropped by policy: {other:?}");
+                        }
+                    }
+                }
+            }
         }
 
         fn write_input(&self, bytes: &[u8]) {
@@ -351,7 +407,7 @@ pub mod imp {
             TerminalWidgetImp {
                 inner: RefCell::new(Inner {
                     config: Config::default(),
-                    term: TerminalState::new(80, 24, 20_000),
+                    term: new_alacritty_engine(80, 24, 20_000),
                     session: None,
                     scroll_offset: 0,
                     selection: None,
@@ -361,6 +417,7 @@ pub mod imp {
                     font: pango::FontDescription::from_string("Monospace 11"),
                     exited: false,
                     text_cache: None,
+                    layout_cache: render::LayoutCache::default(),
                 }),
             }
         }
@@ -512,17 +569,29 @@ pub mod imp {
                     );
                 }
             }
-            let inner = self.inner.borrow();
-            let snap = inner.term.snapshot(inner.scroll_offset);
+            let (snap, font, cell_w, cell_h, selection, exited) = {
+                let inner = self.inner.borrow();
+                (
+                    inner.term.snapshot(inner.scroll_offset),
+                    inner.font.clone(),
+                    inner.cell_w,
+                    inner.cell_h,
+                    inner.selection,
+                    inner.exited,
+                )
+            };
+            let use_cache = std::env::var_os("PIBBLE_NO_LAYOUT_CACHE").is_none();
+            let mut inner = self.inner.borrow_mut();
             render::paint(
                 gtk_snapshot,
                 &obj_upcast(self),
                 &snap,
-                &inner.font,
-                inner.cell_w,
-                inner.cell_h,
-                inner.selection,
-                inner.exited,
+                &font,
+                cell_w,
+                cell_h,
+                selection,
+                exited,
+                use_cache.then_some(&mut inner.layout_cache),
             );
         }
 
@@ -561,6 +630,11 @@ pub mod imp {
                         inner.scroll_offset = max_scroll;
                     }
                     inner.invalidate_text();
+                    // Char offsets refer to the pre-reflow projection; a
+                    // resize reflows lines, so a live selection would slice
+                    // the wrong text. Drop it rather than mis-slice.
+                    inner.selection = None;
+                    inner.drag_anchor = None;
                 }
                 (cols, rows, changed)
             };
@@ -576,8 +650,7 @@ pub mod imp {
     impl AccessibleTextImpl for TerminalWidgetImp {
         fn contents(&self, start: u32, end: u32) -> Option<glib::Bytes> {
             let mut inner = self.inner.borrow_mut();
-            let text = inner.text();
-            let slice = accessibility::slice_chars(&text, start, end);
+            let slice = inner.with_text(|text| accessibility::slice_chars(text, start, end));
             Some(glib::Bytes::from_owned(slice.into_bytes()))
         }
 
@@ -595,8 +668,7 @@ pub mod imp {
                 _ => Granularity::Char,
             };
             let mut inner = self.inner.borrow_mut();
-            let text = inner.text();
-            let (s, e, sub) = accessibility::contents_at(&text, offset, g);
+            let (s, e, sub) = inner.with_text(|text| accessibility::contents_at(text, offset, g));
             Some((s, e, glib::Bytes::from_owned(sub.into_bytes())))
         }
 

@@ -1,0 +1,38 @@
+Pibble
+Copyright (c) 2026 The Pibble Contributors (UmbralCouncil)
+
+This product is licensed under the MIT License or the Apache License,
+Version 2.0, at your option. See the files LICENSE-MIT and LICENSE-APACHE
+in this directory for the full texts.
+
+Third-party components
+======================
+
+This software contains code from, or links against, the following
+third-party components. Their licences apply to their own code; this
+NOTICE satisfies attribution requirements for the Apache-2.0 components
+linked in Phase 1. No third-party code has been vendored (copied into
+this repository) as of the Phase 1 / engine Stage 1 milestone; all
+components are consumed as published crates. If code is vendored in
+future, the relevant licence and copyright notices must be added here
+and in the vendored files before landing.
+
+- alacritty_terminal 0.26.0 — Apache License 2.0
+  Copyright (c) the Alacritty contributors.
+  https://github.com/alacritty/alacritty
+
+- vte 0.15 (via alacritty_terminal::vte) — Apache License 2.0 OR MIT
+  Copyright (c) 2016 Joe Wilm and the Alacritty contributors.
+
+- portable-pty 0.9 — MIT License
+  Copyright (c) 2018 Wez Furlong and contributors.
+
+- gtk4 / gtk4-rs 0.10 (gtk4, gdk4, gsk4, pango, glib, gio, cairo-rs,
+  graphene-rs, gdk-pixbuf-rs sys crates) — MIT License
+  Copyright (c) the gtk-rs contributors.
+
+- libc — MIT License OR Apache License 2.0.
+
+Full transitive dependency licences are enumerated by `cargo about`
+and by the licence texts shipped with each crate; run
+`cargo metadata --format-version 1` for the locked set in Cargo.lock.

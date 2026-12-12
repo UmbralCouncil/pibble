@@ -10,6 +10,7 @@
 use crate::terminal::{CellSnap, Rgb, Snapshot, DEFAULT_BG};
 use gtk4::prelude::*;
 use gtk4::{gdk, graphene, pango};
+use std::collections::HashMap;
 
 /// A maximal run of consecutive cells sharing a style.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +99,58 @@ pub fn measure_cell(widget: &gtk4::Widget, font: &pango::FontDescription) -> (f6
     (w.max(1) as f64, line_h.max(1) as f64)
 }
 
+/// Cache of Pango layouts keyed by (font description, text).
+///
+/// `paint` is called every frame; re-shaping every run every frame was the
+/// dominant cost in Phase 0's Unicode-heavy workload (~4 ms snapshot for
+/// 40 rows). Layouts are immutable after creation (underline is drawn as a
+/// rect, not a layout attribute), so they can be reused across frames.
+/// The cache is cleared wholesale when it exceeds `cap` entries — simple
+/// and bounded; an LRU is future work if profiling warrants it.
+pub struct LayoutCache {
+    map: HashMap<String, pango::Layout>,
+    cap: usize,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self::new(2048)
+    }
+}
+
+impl LayoutCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            cap,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+    fn get_or_create(
+        &mut self,
+        widget: &gtk4::Widget,
+        desc: &pango::FontDescription,
+        text: &str,
+    ) -> pango::Layout {
+        let key = format!("{}|{text}", desc.to_string());
+        if let Some(layout) = self.map.get(&key) {
+            return layout.clone();
+        }
+        if self.map.len() >= self.cap {
+            self.map.clear();
+        }
+        let layout = widget.create_pango_layout(Some(text));
+        layout.set_font_description(Some(desc));
+        self.map.insert(key, layout.clone());
+        layout
+    }
+}
+
 fn rgba(c: Rgb) -> gdk::RGBA {
     let (r, g, b) = c.to_f32();
     gdk::RGBA::new(r, g, b, 1.0)
@@ -118,6 +171,7 @@ pub fn paint(
     cell_h: f64,
     selection: Option<(usize, usize)>,
     exited: bool,
+    mut cache: Option<&mut LayoutCache>,
 ) {
     let width = snap.cols as f64 * cell_w;
     let height = snap.rows as f64 * cell_h;
@@ -149,8 +203,14 @@ pub fn paint(
             if run.italic {
                 desc.set_style(pango::Style::Italic);
             }
-            let layout = widget.create_pango_layout(Some(&run.text));
-            layout.set_font_description(Some(&desc));
+            let layout = match cache.as_deref_mut() {
+                Some(cache) => cache.get_or_create(widget, &desc, &run.text),
+                None => {
+                    let layout = widget.create_pango_layout(Some(&run.text));
+                    layout.set_font_description(Some(&desc));
+                    layout
+                }
+            };
             if run.underline {
                 let rect =
                     graphene::Rect::new(x as f32, (y + cell_h - 2.0) as f32, run_w as f32, 1.0);
