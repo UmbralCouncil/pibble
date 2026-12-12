@@ -177,6 +177,7 @@ pub fn paint(
     cell_h: f64,
     selection: Option<(usize, usize)>,
     exited: bool,
+    cursor_on: bool,
     mut cache: Option<&mut LayoutCache>,
 ) {
     let width = snap.cols as f64 * cell_w;
@@ -237,7 +238,8 @@ pub fn paint(
             let y = cursor.row as f64 * cell_h;
             let rect = graphene::Rect::new(x as f32, y as f32, cell_w as f32, cell_h as f32);
             let (r, g, b) = crate::terminal::CURSOR_COLOR.to_f32();
-            gtk_snapshot.append_color(&gdk::RGBA::new(r, g, b, 0.35), &rect);
+            let alpha = if cursor_on { 0.35 } else { 0.06 };
+            gtk_snapshot.append_color(&gdk::RGBA::new(r, g, b, alpha), &rect);
         }
     }
 

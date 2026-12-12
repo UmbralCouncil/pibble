@@ -36,6 +36,25 @@ struct TabPage {
     primary: TerminalWidget,
     second: Option<TerminalWidget>,
     split: Option<gtk4::Orientation>,
+    paned: Option<gtk4::Paned>,
+}
+
+/// Unparent a widget from whatever container currently holds it
+/// (padded box or paned), so it can be re-wrapped/reinserted cleanly.
+fn detach_widget(w: &gtk4::Widget) {
+    w.unparent();
+}
+
+/// Wrap a terminal in a padded card box (visual breathing room; the
+/// widget's CSS class clips it to rounded corners).
+fn padded(term: &TerminalWidget) -> gtk4::Box {
+    let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    b.set_margin_start(6);
+    b.set_margin_end(6);
+    b.set_margin_top(6);
+    b.set_margin_bottom(6);
+    b.append(term);
+    b
 }
 
 #[derive(Clone)]
@@ -79,20 +98,22 @@ impl Workspace {
             *c
         };
         let primary = self.make_terminal();
-        let (root, second) = match split {
+        let (root, second, paned_widget) = match split {
             Some(orientation) => {
                 let second = self.make_terminal();
                 let paned = gtk4::Paned::new(orientation);
                 paned.set_hexpand(true);
                 paned.set_vexpand(true);
-                paned.set_hexpand(true);
-                paned.set_vexpand(true);
-                paned.set_start_child(Some(&primary));
-                paned.set_end_child(Some(&second));
+                paned.set_start_child(Some(&padded(&primary)));
+                paned.set_end_child(Some(&padded(&second)));
                 paned.set_position(300);
-                (paned.upcast::<gtk4::Widget>(), Some(second))
+                (
+                    paned.clone().upcast::<gtk4::Widget>(),
+                    Some(second),
+                    Some(paned),
+                )
             }
-            None => (primary.clone().upcast::<gtk4::Widget>(), None),
+            None => (padded(&primary).upcast::<gtk4::Widget>(), None, None),
         };
         let page = self
             .notebook
@@ -102,6 +123,7 @@ impl Workspace {
             primary: primary.clone(),
             second,
             split,
+            paned: paned_widget,
         });
         if let Some(second) = &self.tabs.borrow().last().unwrap().second {
             second.start();
@@ -134,16 +156,9 @@ impl Workspace {
         self.save_workspace();
     }
 
-    fn replace_page(&self, idx: usize, root: &gtk4::Widget, number: usize) {
-        self.notebook.remove_page(Some(idx as u32));
-        self.notebook
-            .insert_page(root, Some(&Self::tab_label(number)), Some(idx as u32));
-        self.notebook.set_current_page(Some(idx as u32));
-    }
-
     fn toggle_split(&self, orientation: gtk4::Orientation) {
         let idx = self.current_index();
-        let (number, primary, existing_second, existing_split) = {
+        let (number, primary, existing_second, existing_split, existing_paned) = {
             let tabs = self.tabs.borrow();
             let Some(tab) = tabs.get(idx) else { return };
             (
@@ -151,34 +166,42 @@ impl Workspace {
                 tab.primary.clone(),
                 tab.second.clone(),
                 tab.split,
+                tab.paned.clone(),
             )
         };
+        // Detach both panes from any existing paned FIRST: GTK refuses
+        // to reparent a widget that still has a parent (crash cause).
+        if let Some(paned) = &existing_paned {
+            paned.set_start_child(None::<&gtk4::Widget>);
+            paned.set_end_child(None::<&gtk4::Widget>);
+        }
+        if let Some(second) = &existing_second {
+            second.terminate();
+        }
+        self.notebook.remove_page(Some(idx as u32));
+        // The primary may still be inside its old padded box (page root
+        // was the box, not the terminal) — detach before re-wrapping.
+        detach_widget(&primary.clone().upcast::<gtk4::Widget>());
         if existing_split == Some(orientation) {
-            // Unsplit.
-            if let Some(second) = &existing_second {
-                second.terminate();
-            }
-            self.replace_page(idx, &primary.clone().upcast::<gtk4::Widget>(), number);
+            self.notebook.insert_page(
+                &padded(&primary).upcast::<gtk4::Widget>(),
+                Some(&Self::tab_label(number)),
+                Some(idx as u32),
+            );
+            self.notebook.set_current_page(Some(idx as u32));
             if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
                 tab.second = None;
                 tab.split = None;
+                tab.paned = None;
             }
             primary.grab_focus();
         } else {
-            // Fresh split in the requested orientation (replacing any
-            // existing second pane — one split level in v1).
-            if let Some(second) = &existing_second {
-                second.terminate();
-            }
             let second = self.make_terminal();
             let paned = gtk4::Paned::new(orientation);
             paned.set_hexpand(true);
             paned.set_vexpand(true);
-            // Unparent the primary from its notebook page FIRST — GTK
-            // refuses to reparent a widget that still has a parent.
-            self.notebook.remove_page(Some(idx as u32));
-            paned.set_start_child(Some(&primary));
-            paned.set_end_child(Some(&second));
+            paned.set_start_child(Some(&padded(&primary)));
+            paned.set_end_child(Some(&padded(&second)));
             paned.set_position(300);
             self.notebook.insert_page(
                 &paned.clone().upcast::<gtk4::Widget>(),
@@ -189,6 +212,7 @@ impl Workspace {
             if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
                 tab.second = Some(second.clone());
                 tab.split = Some(orientation);
+                tab.paned = Some(paned);
             }
             second.start();
             primary.grab_focus();
@@ -313,6 +337,29 @@ fn build_window(app: &gtk4::Application, config: &Config) {
 
     let window = gtk4::ApplicationWindow::new(app);
     window.set_title(Some("Pibble"));
+
+    // Visual theme (Phase 4.1 polish): Nord-inspired dark chrome matching
+    // the terminal palette (#1e2430 bg / #d8dee9 fg / #88c0d0 accent).
+    {
+        let css = gtk4::CssProvider::new();
+        css.load_from_string(
+            "window { background: #11161f; } \
+             headerbar { background: #161d29; color: #d8dee9; border: none; } \
+             headerbar button { background: #232c3d; color: #d8dee9; border: 1px solid #323e55; border-radius: 8px; padding: 5px 12px; } \
+             headerbar button:hover { background: #2e3a52; } \
+             notebook > header { background: #141a24; padding: 4px 6px 0 6px; } \
+             notebook tab { background: transparent; color: #8b98ad; border-radius: 8px 8px 0 0; padding: 6px 14px; margin: 2px 2px 0 2px; } \
+             notebook tab:hover { color: #d8dee9; background: #1b2334; } \
+             notebook tab:selected { background: #232c3d; color: #eceff4; box-shadow: inset 0 -2px #88c0d0; } \
+             .pibble-terminal { border-radius: 10px; } \
+             popover contents { background: #1a2231; border-radius: 12px; } \
+             popover list { background: transparent; } \
+             popover list row:selected { background: #2e3a52; border-radius: 8px; }",
+        );
+        if let Some(display) = gtk4::gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(&display, &css, 800);
+        }
+    }
 
     let header = gtk4::HeaderBar::new();
     header.set_title_widget(Some(&gtk4::Label::new(Some("Pibble"))));

@@ -178,6 +178,7 @@ mod frames {
                 ch,
                 None,
                 false,
+                true,
                 self.use_cache.then_some(&mut *cache),
             );
         }
@@ -234,6 +235,7 @@ mod frames {
                         ch,
                         None,
                         false,
+                        true,
                         use_cache.then_some(&mut *cache),
                     );
                 }

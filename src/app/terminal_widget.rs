@@ -42,6 +42,8 @@ struct Inner {
     text_cache: Option<String>,
     layout_cache: render::LayoutCache,
     command_blocks: CommandBlocks,
+    blink_on: bool,
+    last_blink: std::time::Instant,
 }
 
 impl Inner {
@@ -153,6 +155,15 @@ pub mod imp {
                 self.inner.borrow_mut().exited = true;
             }
             if datas.is_empty() && !exited_now {
+                // Cursor blink (~530 ms phase) driven by the poll timer.
+                let now = std::time::Instant::now();
+                let mut inner = self.inner.borrow_mut();
+                if now.duration_since(inner.last_blink) > std::time::Duration::from_millis(530) {
+                    inner.last_blink = now;
+                    inner.blink_on = !inner.blink_on;
+                    drop(inner);
+                    self.obj().queue_draw();
+                }
                 return;
             }
 
@@ -619,6 +630,8 @@ pub mod imp {
                     text_cache: None,
                     layout_cache: render::LayoutCache::default(),
                     command_blocks: CommandBlocks::new(),
+                    blink_on: true,
+                    last_blink: std::time::Instant::now(),
                 }),
             }
         }
@@ -628,6 +641,7 @@ pub mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             let obj = self.obj();
+            obj.add_css_class("pibble-terminal");
             obj.set_can_focus(true);
             obj.set_focusable(true);
             {
@@ -795,7 +809,7 @@ pub mod imp {
                     );
                 }
             }
-            let (snap, font, cell_w, cell_h, selection, exited) = {
+            let (snap, font, cell_w, cell_h, selection, exited, cursor_on) = {
                 let inner = self.inner.borrow();
                 (
                     inner.term.snapshot(inner.scroll_offset),
@@ -804,6 +818,7 @@ pub mod imp {
                     inner.cell_h,
                     inner.selection,
                     inner.exited,
+                    inner.blink_on,
                 )
             };
             let use_cache = std::env::var_os("PIBBLE_NO_LAYOUT_CACHE").is_none();
@@ -817,6 +832,7 @@ pub mod imp {
                 cell_h,
                 selection,
                 exited,
+                cursor_on,
                 use_cache.then_some(&mut inner.layout_cache),
             );
         }
