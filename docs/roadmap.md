@@ -74,7 +74,7 @@ in the app):
 Exit gate per protocol: capability-advertisement truthfulness (TERM/DA),
 caps enforced, no unbounded allocations from protocol payloads (fuzzed).
 
-## Phase 4 — The actual terminal environment (done 2026-12-12 v1: tabs, one-level splits, persistence, search, navigation, palette, Lua — see `phase-4.md`)
+## Phase 4 — The actual terminal environment (done 2026-12-12 v1 — see `phase-4.md`)
 
 The multiplexed workspace (our `pibble-mux` from the architecture doc):
 
@@ -89,7 +89,7 @@ The multiplexed workspace (our `pibble-mux` from the architecture doc):
 Exit gate: keyboard-only management of tabs/splits, restore-after-crash
 shows layout (not fake processes), Orca-navigable pane/tab controls.
 
-## Phase 5 — Accessibility completion and remote capabilities
+## Phase 5 — Accessibility completion and remote capabilities (SSH done; Orca gate attempted in isolation, not passed — see `phase-5.md`)
 
 - Full Orca acceptance matrix (architecture §6 gate): focus/caret/word/
   line review, selection review, braille, on Wayland and X11.

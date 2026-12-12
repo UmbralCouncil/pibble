@@ -88,7 +88,18 @@ pub mod imp {
             {
                 let cfg = self.inner.borrow().config.clone();
                 let (cols, rows) = (cfg.columns, cfg.rows);
-                match Session::spawn_shell(cfg.shell.as_deref(), cols, rows) {
+                let spawned = match &cfg.ssh_host {
+                    Some(host) => {
+                        let ssh = crate::pty::resolve_shell_in(
+                            Some("ssh"),
+                            None,
+                            std::env::var("PATH").ok().as_deref(),
+                        );
+                        Session::spawn_with(&ssh, &[host.as_str()], cols, rows)
+                    }
+                    None => Session::spawn_shell(cfg.shell.as_deref(), cols, rows),
+                };
+                match spawned {
                     Ok(session) => {
                         let mut inner = self.inner.borrow_mut();
                         inner.session = Some(session);

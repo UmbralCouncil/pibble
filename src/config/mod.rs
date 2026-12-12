@@ -18,6 +18,9 @@ pub struct Config {
     /// Allow applications to read/write the clipboard via OSC 52.
     /// Default false (deny); see docs/phase-3.md.
     pub clipboard_from_apps: bool,
+    /// Optional SSH destination (`user@host`); when set, panes spawn
+    /// `ssh <host>` in the PTY instead of a local shell.
+    pub ssh_host: Option<String>,
     /// Optional Lua actions file (Phase 4). Same trust level as shell rc
     /// files: it is the user's own config code, not a sandbox boundary.
     pub lua_actions: Option<String>,
@@ -33,6 +36,7 @@ impl Default for Config {
             shell: None,
             clipboard_from_apps: false,
             lua_actions: None,
+            ssh_host: None,
         }
     }
 }
@@ -81,6 +85,7 @@ impl Config {
                 "font" if !value.is_empty() => config.font = value.to_string(),
                 "shell" if !value.is_empty() => config.shell = Some(value.to_string()),
                 "lua_actions" if !value.is_empty() => config.lua_actions = Some(value.to_string()),
+                "ssh" if !value.is_empty() => config.ssh_host = Some(value.to_string()),
                 "columns" => match value.parse::<u16>() {
                     Ok(v) if v > 0 => config.columns = v,
                     _ => eprintln!("pibble config: invalid columns: {value:?}"),
@@ -123,6 +128,17 @@ mod tests {
         assert!(!Config::parse("clipboard_from_apps = false\n").clipboard_from_apps);
         assert!(!Config::parse("clipboard_from_apps = bogus\n").clipboard_from_apps);
         assert!(!Config::default().clipboard_from_apps);
+    }
+
+    #[test]
+    fn parses_ssh_host() {
+        assert_eq!(
+            Config::parse("ssh = user@example.com\n")
+                .ssh_host
+                .as_deref(),
+            Some("user@example.com")
+        );
+        assert_eq!(Config::default().ssh_host, None);
     }
 
     #[test]
