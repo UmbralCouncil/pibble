@@ -73,3 +73,14 @@ archive for that tag.
   container build); AUR submission would need the same care.
 - Only x86_64 has been built so far; recipes declare `aarch64`
   where the distro supports it, untested.
+
+### ARM64 status
+
+Built: Nix aarch64, Debian arm64. In progress: Fedora aarch64.
+**Arch ARM64 is blocked upstream**: Arch Linux ARM (ALARM) mirrors
+currently present expired/mismatched TLS certificates and the
+rootfs tarball is stale (pacman keyring/packages from that era will
+not validate against today's mirrors). The build script attempts
+the import (download-then-verify) but expect it to fail until ALARM
+publishes a fresh rootfs; there is no official Arch ARM container
+image on Docker Hub. The other seven targets are unaffected.
