@@ -16,7 +16,7 @@ plan, `docs/implementation-status.md` for status, and
 Orca acceptance run, graphics-protocol rendering (payloads are
 safely ignored for now), and Arch ARM builds (blocked upstream).
 
-![Pibble icon](assets/org.pibble.Pibble.png)
+<img src="assets/org.pibble.Pibble.png" alt="Pibble icon" width="128">
 
 ## Features
 
