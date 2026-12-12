@@ -1,14 +1,40 @@
 # Pibble
 
-An accessibility-first terminal emulator for Linux. Rust + GTK 4 +
-`alacritty_terminal`, with the logical terminal state kept independent of
-rendering and of the PTY transport.
+An accessibility-first terminal emulator for Linux. Rust + GTK 4 with a
+**Pibble-owned terminal engine** (`src/terminal/pibble_engine.rs` — grid,
+scrollback, modes, reflow and response generation; the `vte` crate is
+used only as the byte-stream parser behind a replaceable interface).
+Logical terminal state is kept independent of rendering, accessibility,
+and the PTY transport.
 
-**Status: Phases 1–5 implemented (v1).** Pibble-owned terminal engine
-(no Alacritty), tabs/splits, OSC 8/52/133 protocols, kitty keyboard
-subset, Lua actions, SSH transport, workspace persistence, and an
+**Status: Phases 1–5 implemented (v1).** Tabs and nested split panes,
+workspace persistence, search, command palette, Lua actions, SSH
+transport, OSC 8/52/133 protocols, kitty keyboard subset, and an
 AT-SPI accessible-text interface. See `docs/roadmap.md` for the phase
-plan and `docs/implementation-status.md` for status/limitations.
+plan, `docs/implementation-status.md` for status, and
+`docs/packaging.md` for distro shipping. Known open items: full
+Orca acceptance run, graphics-protocol rendering (payloads are
+safely ignored for now), and Arch ARM builds (blocked upstream).
+
+![Pibble icon](assets/org.pibble.Pibble.png)
+
+## Features
+
+- Own engine: VT100/xterm semantics, alternate screen, scroll regions,
+  256/RGB colour, wide + combining Unicode, resize reflow with
+  wrapline joining, device replies (CPR/DA/DECRQM)
+- Tabs (dynamic titles from the foreground process or OSC title) and
+  nested split panes (depth ≤ 2, ≤ 3 panes per tab), persisted layout
+- Accessibility-first: `GtkAccessibleText` (contents, caret, selection,
+  extents), coalesced change announcements, tab/pane announcements
+  via standard AT-SPI paths, focus-highlighted panes
+- Protocols: OSC 8 hyperlinks (Ctrl+click opens), OSC 52 clipboard
+  (deny-by-default, opt-in), OSC 133 shell integration with command
+  navigation, kitty keyboard disambiguation, synchronized output,
+  mouse reporting forwarding (SGR/X10) for TUIs
+- Lua actions (`pibble.*` API) from the command palette; SSH panes
+  via the system OpenSSH client; bounded PTY queues with backpressure
+  and process-tree termination (no orphaned shells)
 
 ## Build and run
 
@@ -16,44 +42,90 @@ With Nix (recommended):
 
 ```sh
 nix build .#default && ./result/bin/pibble
-nix develop            # dev shell with GTK, Orca, Xvfb, xdotool, …
-cargo test             # unit + PTY integration tests (headless)
+nix run .#default          # or just run the built binary
+nix develop                # dev shell: GTK, Orca, Xvfb, xdotool, …
+cargo test                 # unit, PTY integration, differential/golden tests
 ```
 
-Without Nix you need a Rust toolchain, GTK ≥ 4.16 development libraries
-(`gtk4`, `pango`, … — the `v4_16` gtk4-rs feature is used for accessible
-text extents), and `pkg-config`:
+Without Nix you need a Rust toolchain (≥ 1.85), GTK ≥ 4.16 development
+libraries (`gtk4`, `pango`, … — the `v4_16` gtk4-rs feature is used for
+accessible text extents), and `pkg-config`:
 
 ```sh
-cargo build --release && ./target/release/pibble
+make install PREFIX=/usr   # builds release binary + installs desktop/icon/docs
+# or: cargo build --release && ./target/release/pibble
 ```
+
+### Distro packages
+
+Native packages are built per-distro in containers (the only way to
+get glibc-compatible artifacts):
+
+```sh
+./packaging/build-distro.sh debian   # .deb
+./packaging/build-distro.sh fedora   # .rpm (Fedora/RHEL)
+./packaging/build-distro.sh arch     # .pkg.tar.zst
+./packaging/build-all.sh             # all 8: Nix/Debian/Fedora/Arch x amd64+arm64
+```
+
+See `docs/packaging.md` for details and current build status, and
+`ship.zsh --all-distros-pibble` (in `~/Projects/UmbraProject`) for the
+full release flow.
 
 ## Usage
 
-- Type normally; Ctrl+C sends SIGINT to the foreground process (it does
-  not copy — use Ctrl+Shift+C to copy, Ctrl+Shift+V to paste).
-- Mouse drag selects text; double-click selects a word.
-- Mouse wheel or Page Up/Page Down scrolls through scrollback.
-- Close the window (or Alt+F4) to terminate the shell cleanly.
+- Type normally; Ctrl+C sends SIGINT to the foreground process.
+- **Copy/paste:** Ctrl+Shift+C / Ctrl+Shift+V (Shift+Insert also pastes).
+- **Scrollback:** mouse wheel, Shift+PageUp/PageDown (page),
+  Shift+Up/Shift+Down (line by line). On the alternate screen these
+  keys and the wheel go to the application instead (TUI scrollback).
+- **Clicks:** mouse events are forwarded to applications that enable
+  mouse reporting (e.g. OpenCode, htop). Shift+click/drag selects text
+  on our side; double-click selects a word; Ctrl+click opens links.
+- Close the window (or Alt+F4) to terminate all shells cleanly —
+  no orphaned processes.
 
-Configuration: `~/.config/pibble/config.toml` may set `font`, `shell`,
-`columns`, `rows`, `scrollback`, `ssh`, `clipboard_from_apps`, and
-`lua_actions` (see `src/config/mod.rs`). Shortcuts: Ctrl+Shift+T/W tabs,
-Ctrl+Shift+S/H splits, Ctrl+Shift+F search, Ctrl+Shift+P palette,
-Alt+Up/Down command navigation, Ctrl+Shift+C/V copy/paste.
+### Shortcuts
 
+| Keys | Action |
+| --- | --- |
+| Ctrl+Shift+T / W | New tab / close tab (× on each tab too) |
+| Ctrl+Tab | Next tab (announced to screen readers) |
+| Ctrl+Shift+S / H | Split side-by-side / stacked (nests, max depth 2, max 3 panes) |
+| Ctrl+Arrow | Move focus between panes |
+| Ctrl+Alt+W | Close focused pane |
+| Ctrl+Shift+F | Search scrollback |
+| Ctrl+Shift+P | Command palette |
+| Alt+Up / Alt+Down | Previous / next command (OSC 133) |
+| Ctrl+Shift+C / V | Copy / paste |
+
+### Configuration
+
+`~/.config/pibble/config.toml` may set `font`, `shell`, `columns`,
+`rows`, `scrollback`, `ssh` (`user@host`), `clipboard_from_apps`
+(`true` to allow OSC 52 clipboard access by applications), and
+`lua_actions` (path to a Lua file defining palette actions).
+Layout (tabs/splits) persists separately in `workspace.toml`.
 Set `PIBBLE_DEBUG=1` for key/input diagnostics on stderr.
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
-| `src/terminal/` | Logical terminal state + text projections (no GTK/PTY) |
-| `src/pty/` | PTY spawn, threaded reader/writer/waiter, resize, lifecycle |
-| `src/render/` | Cell-run grouping + GTK snapshot painter |
+| `src/terminal/pibble_engine.rs` | **Pibble-owned terminal engine** (grid, scrollback, modes, reflow, replies) |
+| `src/terminal/` | `TerminalEngine` trait, snapshots, text projections, events |
+| `src/pty/` | PTY spawn, threaded reader/writer/waiter, bounded queues, process-tree lifecycle |
+| `src/render/` | Cell-run grouping + GTK snapshot painter (GSK/Pango) |
 | `src/accessibility/` | Pure text/offset helpers for `GtkAccessibleText` |
-| `src/app/` | GTK application, terminal widget, key translation |
-| `src/config/` | Minimal config loading |
-| `src/terminal/pibble_engine.rs` | **Pibble-owned terminal engine** |
+| `src/app/` | GTK application, workspace (tabs/panes), widget, Lua actions, keys |
+| `src/config/` | Minimal config + workspace persistence |
+| `examples/bench.rs` | CPU + frame-throughput benchmarks (`bench cpu` / `bench frames`) |
+| `packaging/` | Makefile-driven distro recipes (PKGBUILD, Debian, RPM spec) |
 | `spikes/` | Phase 0 validation experiments (retained, not shipped) |
-| `docs/` | Architecture proposal, validation records, Phase 1 status |
+| `docs/` | Architecture, roadmap, per-phase records, packaging |
+
+## License
+
+Dual-licensed under MIT or Apache-2.0, at your option. See
+`LICENSE-MIT`, `LICENSE-APACHE`, and `NOTICE` for full texts and
+third-party attributions.
