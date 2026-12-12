@@ -1777,9 +1777,14 @@ impl TerminalEngine for PibbleEngine {
                     }
                 }
                 None => {
-                    if pos < data.len() {
-                        self.advance_parser(&data[pos..]);
-                    }
+                    let remaining = &data[pos..];
+                    let prefix_len = (1..OSC133_PREFIX.len())
+                        .rev()
+                        .find(|&len| remaining.ends_with(&OSC133_PREFIX[..len]))
+                        .unwrap_or(0);
+                    let split = remaining.len() - prefix_len;
+                    self.advance_parser(&remaining[..split]);
+                    self.osc_pending.extend_from_slice(&remaining[split..]);
                     break;
                 }
             }
@@ -1954,8 +1959,11 @@ impl TerminalEngine for PibbleEngine {
 }
 
 /// Find the start of an `ESC ] 133 ;` sequence in `hay`.
+const OSC133_PREFIX: &[u8] = b"\x1b]133;";
+
 fn find_osc133(hay: &[u8]) -> Option<usize> {
-    hay.windows(6).position(|w| w == b"\x1b]133;")
+    hay.windows(OSC133_PREFIX.len())
+        .position(|window| window == OSC133_PREFIX)
 }
 
 /// Find OSC terminator (BEL or ST) in `osc` (starting at ESC); returns

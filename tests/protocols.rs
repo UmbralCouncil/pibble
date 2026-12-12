@@ -53,18 +53,23 @@ fn osc133_markers_in_order_with_exit_code() {
 
 #[test]
 fn osc133_split_across_feeds() {
-    let mut e = engine();
-    let _ = e.feed(b"\x1b]133");
-    let _ = e.feed(b";A\x07prompt$ ");
-    let events = e.feed(b"\x1b]133;D;3\x07");
-    assert!(matches!(
-        &events[..],
-        [EngineEvent::SemanticMarker {
-            kind: SemanticKind::CommandFinished,
-            exit_code: Some(3),
-            ..
-        }]
-    ));
+    let sequence = b"\x1b]133;D;3\x1b\\";
+    for split in 1..sequence.len() {
+        let mut e = engine();
+        assert!(e.feed(&sequence[..split]).is_empty(), "split {split}");
+        let events = e.feed(&sequence[split..]);
+        assert!(
+            matches!(
+                &events[..],
+                [EngineEvent::SemanticMarker {
+                    kind: SemanticKind::CommandFinished,
+                    exit_code: Some(3),
+                    ..
+                }]
+            ),
+            "split {split}"
+        );
+    }
 }
 
 #[test]

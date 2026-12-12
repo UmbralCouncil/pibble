@@ -74,6 +74,7 @@ struct Workspace {
     palette: gtk4::Popover,
     palette_list: gtk4::ListBox,
     palette_actions: RefCell<Vec<PaletteAction>>,
+    self_ref: RefCell<Option<std::rc::Weak<Workspace>>>,
     lua: RefCell<Option<lua_actions::LuaActions>>,
 }
 
@@ -87,8 +88,37 @@ impl Workspace {
         term
     }
 
-    fn tab_label(number: usize) -> gtk4::Label {
-        gtk4::Label::new(Some(&format!("Shell {number}")))
+    fn tab_label_widget(&self, number: usize) -> gtk4::Box {
+        let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let label = gtk4::Label::new(Some(&format!("Shell {number}")));
+        let close = gtk4::Button::from_icon_name("window-close-symbolic");
+        close.set_tooltip_text(Some("Close tab"));
+        close.add_css_class("flat");
+        b.append(&label);
+        b.append(&close);
+        let weak = self.self_ref.borrow().clone();
+        close.connect_clicked(move |_| {
+            if let Some(ws) = weak.as_ref().and_then(|w| w.upgrade()) {
+                ws.close_tab_by_number(number);
+            }
+        });
+        b
+    }
+
+    fn close_tab_by_number(&self, number: usize) {
+        let idx = self.tabs.borrow().iter().position(|t| t.number == number);
+        let Some(idx) = idx else { return };
+        if self.tabs.borrow().len() <= 1 {
+            self.window.close();
+            return;
+        }
+        self.notebook.remove_page(Some(idx as u32));
+        let tab = self.tabs.borrow_mut().remove(idx);
+        tab.primary.terminate();
+        if let Some(second) = &tab.second {
+            second.terminate();
+        }
+        self.save_workspace();
     }
 
     fn new_tab(&self, split: Option<gtk4::Orientation>) {
@@ -117,7 +147,7 @@ impl Workspace {
         };
         let page = self
             .notebook
-            .append_page(&root, Some(&Self::tab_label(number)));
+            .append_page(&root, Some(&self.tab_label_widget(number)));
         self.tabs.borrow_mut().push(TabPage {
             number,
             primary: primary.clone(),
@@ -142,18 +172,11 @@ impl Workspace {
     }
 
     fn close_current_tab(&self) {
-        if self.tabs.borrow().len() <= 1 {
-            self.window.close();
-            return;
+        let idx = self.current_index();
+        if let Some(tab) = self.tabs.borrow().get(idx) {
+            let n = tab.number;
+            self.close_tab_by_number(n);
         }
-        let idx = self.current_index().min(self.tabs.borrow().len() - 1);
-        self.notebook.remove_page(Some(idx as u32));
-        let tab = self.tabs.borrow_mut().remove(idx);
-        tab.primary.terminate();
-        if let Some(second) = &tab.second {
-            second.terminate();
-        }
-        self.save_workspace();
     }
 
     fn toggle_split(&self, orientation: gtk4::Orientation) {
@@ -185,7 +208,7 @@ impl Workspace {
         if existing_split == Some(orientation) {
             self.notebook.insert_page(
                 &padded(&primary).upcast::<gtk4::Widget>(),
-                Some(&Self::tab_label(number)),
+                Some(&self.tab_label_widget(number)),
                 Some(idx as u32),
             );
             self.notebook.set_current_page(Some(idx as u32));
@@ -205,7 +228,7 @@ impl Workspace {
             paned.set_position(300);
             self.notebook.insert_page(
                 &paned.clone().upcast::<gtk4::Widget>(),
-                Some(&Self::tab_label(number)),
+                Some(&self.tab_label_widget(number)),
                 Some(idx as u32),
             );
             self.notebook.set_current_page(Some(idx as u32));
@@ -351,6 +374,7 @@ fn build_window(app: &gtk4::Application, config: &Config) {
              notebook tab { background: transparent; color: #8b98ad; border-radius: 8px 8px 0 0; padding: 6px 14px; margin: 2px 2px 0 2px; } \
              notebook tab:hover { color: #d8dee9; background: #1b2334; } \
              notebook tab:selected { background: #232c3d; color: #eceff4; box-shadow: inset 0 -2px #88c0d0; } \
+             notebook tab button { padding: 2px; min-width: 14px; min-height: 14px; border-radius: 6px; } \
              .pibble-terminal { border-radius: 10px; } \
              popover contents { background: #1a2231; border-radius: 12px; } \
              popover list { background: transparent; } \
@@ -430,7 +454,9 @@ fn build_window(app: &gtk4::Application, config: &Config) {
         palette_list: list.clone(),
         palette_actions: RefCell::new((0..8).map(PaletteAction::Builtin).collect()),
         lua: RefCell::new(None),
+        self_ref: RefCell::new(None),
     });
+    *state.self_ref.borrow_mut() = Some(Rc::downgrade(&state));
     state.load_lua();
 
     // Header button wiring.

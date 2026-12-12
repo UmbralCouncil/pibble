@@ -41,6 +41,22 @@ fn shell_echo_and_exit() {
 }
 
 #[test]
+fn closing_pty_descriptors_does_not_report_early_exit() {
+    if !Path::new("/bin/sh").exists() {
+        return;
+    }
+    let session = Session::spawn_with(
+        Path::new("/bin/sh"),
+        &["-c", "exec 0<&- 1>&- 2>&-; sleep 2.5; exit 7"],
+        80,
+        24,
+    )
+    .unwrap();
+    let (_, code) = collect_until_exit(&session, Duration::from_secs(10));
+    assert_eq!(code, Some(7));
+}
+
+#[test]
 fn resize_reaches_process() {
     if !Path::new("/bin/sh").exists() {
         return;

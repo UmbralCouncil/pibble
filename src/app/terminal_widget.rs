@@ -142,7 +142,9 @@ pub mod imp {
             {
                 let inner = self.inner.borrow();
                 if let Some(session) = inner.session.as_ref() {
-                    loop {
+                    // Yield to input and rendering even when a producer
+                    // continuously refills the PTY event channel.
+                    for _ in 0..32 {
                         match session.events.try_recv() {
                             Ok(SessionEvent::Data(bytes)) => datas.push(bytes),
                             Ok(SessionEvent::Exited(_)) => exited_now = true,
@@ -460,6 +462,48 @@ pub mod imp {
                 if w > 1.0 && h > 1.0 {
                     inner.cell_w = w;
                     inner.cell_h = h;
+                }
+            }
+        }
+
+        /// Resize grid+PTY to fit an allocation. Called from both
+        /// `size_allocate` and `snapshot`: the first allocation can arrive
+        /// before cell metrics are measurable, leaving cols/rows stuck at
+        /// the config defaults (80x24) while the window is larger — the
+        /// "terminal only fills part of the window" bug (cols and rows).
+        /// Re-checking per snapshot self-heals once metrics exist.
+        fn apply_allocation_size(&self, width: i32, height: i32) {
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            self.ensure_metrics();
+            let (cols, rows, changed) = {
+                let mut inner = self.inner.borrow_mut();
+                if inner.cell_w <= 1.0 || inner.cell_h <= 1.0 {
+                    return;
+                }
+                let cols = ((width as f64 / inner.cell_w) as u16).max(1);
+                let rows = ((height as f64 / inner.cell_h) as u16).max(1);
+                let changed =
+                    cols as usize != inner.term.columns() || rows as usize != inner.term.rows();
+                if changed {
+                    inner.term.resize(cols, rows);
+                    let max_scroll = inner.term.history_size();
+                    if inner.scroll_offset > max_scroll {
+                        inner.scroll_offset = max_scroll;
+                    }
+                    inner.invalidate_text();
+                    // Offsets refer to the pre-reflow projection; drop
+                    // the selection rather than mis-slice after reflow.
+                    inner.selection = None;
+                    inner.drag_anchor = None;
+                }
+                (cols, rows, changed)
+            };
+            if changed {
+                let inner = self.inner.borrow();
+                if let Some(session) = inner.session.as_ref() {
+                    session.resize(cols, rows);
                 }
             }
         }
@@ -801,6 +845,9 @@ pub mod imp {
     impl WidgetImpl for TerminalWidgetImp {
         fn snapshot(&self, gtk_snapshot: &gtk4::Snapshot) {
             self.ensure_metrics();
+            // Self-heal grid size if the first allocation raced metric
+            // measurement (cols/rows stuck at config defaults).
+            self.apply_allocation_size(self.obj().width(), self.obj().height());
             if debug_enabled() {
                 let inner = self.inner.borrow();
                 eprintln!(
@@ -877,40 +924,7 @@ pub mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
             self.parent_size_allocate(width, height, _baseline);
-            if width <= 0 || height <= 0 {
-                return;
-            }
-            self.ensure_metrics();
-            let (cols, rows, changed) = {
-                let mut inner = self.inner.borrow_mut();
-                if inner.cell_w == 0.0 {
-                    return;
-                }
-                let cols = ((width as f64 / inner.cell_w) as u16).max(1);
-                let rows = ((height as f64 / inner.cell_h) as u16).max(1);
-                let changed =
-                    cols as usize != inner.term.columns() || rows as usize != inner.term.rows();
-                if changed {
-                    inner.term.resize(cols, rows);
-                    let max_scroll = inner.term.history_size();
-                    if inner.scroll_offset > max_scroll {
-                        inner.scroll_offset = max_scroll;
-                    }
-                    inner.invalidate_text();
-                    // Char offsets refer to the pre-reflow projection; a
-                    // resize reflows lines, so a live selection would slice
-                    // the wrong text. Drop it rather than mis-slice.
-                    inner.selection = None;
-                    inner.drag_anchor = None;
-                }
-                (cols, rows, changed)
-            };
-            if changed {
-                let inner = self.inner.borrow();
-                if let Some(session) = inner.session.as_ref() {
-                    session.resize(cols, rows);
-                }
-            }
+            self.apply_allocation_size(width, height);
         }
     }
 

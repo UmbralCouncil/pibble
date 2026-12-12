@@ -201,6 +201,15 @@ impl Session {
             })
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
         let mut command = CommandBuilder::new(program);
         for arg in args {
             command.arg(arg);
@@ -233,157 +242,120 @@ impl Session {
         let (event_tx, event_rx) = mpsc::sync_channel::<SessionEvent>(EVENT_CHANNEL_CAP);
         let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(INPUT_CHANNEL_CAP);
 
-        // Writer thread.
-        {
-            let master_clone = Arc::clone(&master);
-            std::thread::spawn(move || {
-                let writer = {
-                    let guard = master_clone.lock().unwrap();
-                    match guard.as_ref() {
-                        Some(m) => m.take_writer(),
-                        None => return,
-                    }
-                };
-                let writer = match writer {
-                    Ok(w) => w,
-                    Err(_) => return,
-                };
-                let mut writer = writer;
-                for bytes in input_rx {
-                    if writer.write_all(&bytes).is_err() {
-                        break;
-                    }
-                    let _ = writer.flush();
+        std::thread::spawn(move || {
+            for bytes in input_rx {
+                if writer.write_all(&bytes).is_err() {
+                    break;
                 }
-            });
-        }
+                let _ = writer.flush();
+            }
+        });
 
-        // Exit code shared waiter -> reader. The reader is the ONLY sender
-        // on the event channel and emits Exited last, after draining all
-        // buffered output. (Two senders racing could let Exited overtake
-        // Data chunks still queued in a blocked reader — tail loss under
-        // load, found by the rapid-output test in Phase 1.1.)
-        let exit_code: Arc<Mutex<Option<Option<i32>>>> = Arc::new(Mutex::new(None));
-
-        // Reader thread. `send` on a sync_channel blocks when full — that
-        // block IS the backpressure mechanism (see module docs).
-        {
-            let master_clone = Arc::clone(&master);
-            let tx = event_tx.clone();
-            let exit_code = Arc::clone(&exit_code);
-            std::thread::spawn(move || {
-                let reader = {
-                    let guard = master_clone.lock().unwrap();
-                    match guard.as_ref() {
-                        Some(m) => m.try_clone_reader(),
-                        None => return,
-                    }
-                };
-                let mut reader = match reader {
-                    Ok(r) => r,
-                    Err(_) => return,
-                };
-                let mut buf = [0u8; 8192];
-                let mut readable_streak_after_exit = 0u32;
-                'outer: loop {
-                    // Poll with a short timeout so child exit is noticed
-                    // even if a grandchild holds the slave open (no EOF).
-                    #[cfg(unix)]
-                    let ready = match master_fd {
-                        Some(fd) => {
-                            let mut pfd = libc::pollfd {
-                                fd,
-                                events: libc::POLLIN,
-                                revents: 0,
-                            };
-                            // SAFETY: fd borrowed from the master handle,
-                            // which outlives this thread (held in Session).
-                            let ret = unsafe { libc::poll(&mut pfd, 1, 20) };
-                            if ret > 0 {
-                                pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
-                            } else {
-                                false
+        // Only the reader sends session events, so exit follows output.
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let reader_master = Arc::clone(&master);
+        std::thread::spawn(move || {
+            // Keep the handle backing the polled descriptor alive.
+            let _master = reader_master;
+            let mut exit_code = None;
+            let mut buf = [0u8; 8192];
+            let mut readable_streak_after_exit = 0u32;
+            'outer: loop {
+                // Poll with a short timeout so child exit is noticed
+                // even if a grandchild holds the slave open (no EOF).
+                #[cfg(unix)]
+                let ready = match master_fd {
+                    Some(fd) => {
+                        let mut pfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: fd borrowed from the master handle,
+                        // which outlives this thread (held in Session).
+                        let ret = unsafe { libc::poll(&mut pfd, 1, 20) };
+                        if ret > 0 {
+                            pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                        } else {
+                            if ret < 0 {
+                                if std::io::Error::last_os_error().kind()
+                                    == std::io::ErrorKind::Interrupted
+                                {
+                                    continue 'outer;
+                                }
+                                break 'outer;
                             }
+                            false
                         }
-                        None => true,
-                    };
-                    #[cfg(not(unix))]
-                    let ready = true;
-                    let child_exited = exit_code.lock().unwrap().is_some();
-                    if ready {
-                        match reader.read(&mut buf) {
-                            Ok(0) => break 'outer,
-                            Ok(n) => {
-                                if tx.send(SessionEvent::Data(buf[..n].to_vec())).is_err() {
+                    }
+                    None => true,
+                };
+                #[cfg(not(unix))]
+                let ready = true;
+                if exit_code.is_none() {
+                    exit_code = exit_rx.try_recv().ok();
+                }
+                let child_exited = exit_code.is_some();
+                if ready {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break 'outer,
+                        Ok(n) => {
+                            if event_tx
+                                .send(SessionEvent::Data(buf[..n].to_vec()))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if child_exited {
+                                readable_streak_after_exit += 1;
+                                // Grandchild flooding after child exit:
+                                // drain briefly, then deliver Exited.
+                                if readable_streak_after_exit > 25 {
                                     break 'outer;
                                 }
-                                if child_exited {
-                                    readable_streak_after_exit += 1;
-                                    // Grandchild flooding after child exit:
-                                    // drain briefly, then deliver Exited.
-                                    if readable_streak_after_exit > 25 {
-                                        break 'outer;
-                                    }
-                                } else {
-                                    readable_streak_after_exit = 0;
-                                }
-                                continue 'outer;
+                            } else {
+                                readable_streak_after_exit = 0;
                             }
-                            Err(e) if e.raw_os_error() == Some(5) => break 'outer, // EIO: slave closed
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                                continue 'outer
-                            }
-                            Err(_) => break 'outer,
+                            continue 'outer;
                         }
-                    }
-                    // No data within the poll window.
-                    if child_exited {
-                        // Final drain attempt: data may still be buffered
-                        // in the kernel even though the child is gone.
-                        #[cfg(unix)]
-                        if let Some(fd) = master_fd {
-                            let mut pfd = libc::pollfd {
-                                fd,
-                                events: libc::POLLIN,
-                                revents: 0,
-                            };
-                            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
-                            if ret > 0 && pfd.revents & libc::POLLIN != 0 {
-                                continue 'outer;
-                            }
-                        }
-                        break 'outer;
+                        Err(e) if e.raw_os_error() == Some(libc::EIO) => break 'outer, // EIO: slave closed
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue 'outer,
+                        Err(_) => break 'outer,
                     }
                 }
-                // EOF (or child exit with slave held open): wait briefly
-                // for the waiter to record the code, then emit Exited LAST.
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                let code = loop {
-                    if let Some(code) = *exit_code.lock().unwrap() {
-                        break code;
+                // No data within the poll window.
+                if child_exited {
+                    // Final drain attempt: data may still be buffered
+                    // in the kernel even though the child is gone.
+                    #[cfg(unix)]
+                    if let Some(fd) = master_fd {
+                        let mut pfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+                        if ret > 0 && pfd.revents & libc::POLLIN != 0 {
+                            continue 'outer;
+                        }
                     }
-                    if std::time::Instant::now() >= deadline {
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                };
-                let _ = tx.send(SessionEvent::Exited(code));
-            });
-        }
+                    break 'outer;
+                }
+            }
+            // Slave EOF can precede process exit if the child closes
+            // its descriptors and continues running.
+            let code = exit_code.or_else(|| exit_rx.recv().ok()).flatten();
+            let _ = event_tx.send(SessionEvent::Exited(code));
+        });
 
-        // Waiter thread: owns the child handle, records its exit code for
-        // the reader (sole channel sender). Does not send directly.
         {
-            let exit_code_clone = Arc::clone(&exit_code);
-            let exited_clone = Arc::clone(&exited);
+            let exited = Arc::clone(&exited);
             std::thread::spawn(move || {
-                let result = child.wait();
-                exited_clone.store(true, Ordering::SeqCst);
-                let code = result.ok().map(|s| s.exit_code() as i32);
-                *exit_code_clone.lock().unwrap() = Some(code);
+                let code = child.wait().ok().map(|status| status.exit_code() as i32);
+                exited.store(true, Ordering::SeqCst);
+                let _ = exit_tx.send(code);
             });
         }
-        drop(event_tx);
 
         Ok(Self {
             input_tx: Some(input_tx),
@@ -458,8 +430,7 @@ impl Session {
     /// runs on its own thread), so it is safe to call from the GTK thread
     /// during window close.
     pub fn terminate(&mut self) {
-        self.input_tx.take();
-        if self.exited.load(Ordering::SeqCst) {
+        if self.input_tx.take().is_none() || self.exited.load(Ordering::SeqCst) {
             return;
         }
         match self.child_pid {
