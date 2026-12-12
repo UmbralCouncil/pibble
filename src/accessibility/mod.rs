@@ -18,6 +18,33 @@ pub enum Granularity {
     Sentence,
 }
 
+/// Minimal changed character range between two text projections.
+/// Returns `(start, old_end, new_end)` for remove/insert notifications.
+pub fn changed_range(old: &str, new: &str) -> Option<(u32, u32, u32)> {
+    if old == new {
+        return None;
+    }
+    let start = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_len = old.chars().count();
+    let new_len = new.chars().count();
+    let suffix = old
+        .chars()
+        .rev()
+        .zip(new.chars().rev())
+        .take((old_len - start).min(new_len - start))
+        .take_while(|(a, b)| a == b)
+        .count();
+    Some((
+        start as u32,
+        (old_len - suffix) as u32,
+        (new_len - suffix) as u32,
+    ))
+}
+
 fn char_vec(text: &str) -> Vec<char> {
     text.chars().collect()
 }
@@ -199,6 +226,15 @@ mod tests {
         assert_eq!((s, e), (5, 6));
         assert_eq!(sub, "世");
         assert_eq!(slice_chars("café", 0, 4), "café");
+    }
+
+    #[test]
+    fn changed_range_tracks_input_before_later_lines() {
+        assert_eq!(changed_range("$ \nnext", "$ a\nnext"), Some((2, 2, 3)));
+        assert_eq!(changed_range("$ a\nnext", "$ a1\nnext"), Some((3, 3, 4)));
+        assert_eq!(changed_range("$ a1\nnext", "$ b1\nnext"), Some((2, 3, 3)));
+        assert_eq!(changed_range("$ é\nnext", "$ 😀\nnext"), Some((2, 3, 3)));
+        assert_eq!(changed_range("same", "same"), None);
     }
 
     #[test]

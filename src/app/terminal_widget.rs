@@ -171,9 +171,13 @@ pub mod imp {
                 return;
             }
 
-            let (old_len, old_caret) = {
-                let inner = self.inner.borrow();
-                (inner.term.total_chars(), inner.term.caret_offset())
+            let (old_text, old_caret) = {
+                let mut inner = self.inner.borrow_mut();
+                let text = inner
+                    .text_cache
+                    .take()
+                    .unwrap_or_else(|| inner.term.all_text());
+                (text, inner.term.caret_offset())
             };
             let mut engine_events: Vec<EngineEvent> = Vec::new();
             {
@@ -187,25 +191,20 @@ pub mod imp {
                 inner.invalidate_text();
             }
             self.route_engine_events(engine_events);
-            let new_len = {
-                let inner = self.inner.borrow();
-                inner.term.total_chars()
+            let changed = {
+                let mut inner = self.inner.borrow_mut();
+                inner.with_text(|text| accessibility::changed_range(&old_text, text))
             };
 
             let obj = self.obj();
             if let Ok(at) = obj.clone().dynamic_cast::<gtk4::AccessibleText>() {
-                if new_len >= old_len && new_len > old_len {
-                    at.update_contents(
-                        AccessibleTextContentChange::Insert,
-                        old_len as u32,
-                        new_len as u32,
-                    );
-                } else if new_len < old_len {
-                    at.update_contents(
-                        AccessibleTextContentChange::Remove,
-                        new_len as u32,
-                        old_len as u32,
-                    );
+                if let Some((start, old_end, new_end)) = changed {
+                    if old_end > start {
+                        at.update_contents(AccessibleTextContentChange::Remove, start, old_end);
+                    }
+                    if new_end > start {
+                        at.update_contents(AccessibleTextContentChange::Insert, start, new_end);
+                    }
                 }
                 let caret = self.inner.borrow().term.caret_offset();
                 if caret != old_caret {
