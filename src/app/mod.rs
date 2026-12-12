@@ -37,6 +37,8 @@ struct TabPage {
     second: Option<TerminalWidget>,
     split: Option<gtk4::Orientation>,
     paned: Option<gtk4::Paned>,
+    label: gtk4::Label,
+    label_box: gtk4::Box,
 }
 
 /// Unparent a widget from whatever container currently holds it
@@ -110,7 +112,7 @@ impl Workspace {
         term
     }
 
-    fn tab_label_widget(&self, number: usize) -> gtk4::Box {
+    fn tab_label_widget(&self, number: usize) -> (gtk4::Box, gtk4::Label) {
         let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let label = gtk4::Label::new(Some(&format!("Shell {number}")));
         let close = gtk4::Button::from_icon_name("window-close-symbolic");
@@ -128,7 +130,7 @@ impl Workspace {
                 ws.close_tab_by_number(number);
             }
         });
-        b
+        (b, label)
     }
 
     fn close_tab_by_number(&self, number: usize) {
@@ -171,15 +173,16 @@ impl Workspace {
             }
             None => (padded(&primary).upcast::<gtk4::Widget>(), None, None),
         };
-        let page = self
-            .notebook
-            .append_page(&root, Some(&self.tab_label_widget(number)));
+        let (label_box, label) = self.tab_label_widget(number);
+        let page = self.notebook.append_page(&root, Some(&label_box));
         self.tabs.borrow_mut().push(TabPage {
             number,
             primary: primary.clone(),
             second,
             split,
             paned: paned_widget,
+            label,
+            label_box,
         });
         if let Some(second) = &self.tabs.borrow().last().unwrap().second {
             second.start();
@@ -232,9 +235,10 @@ impl Workspace {
         // was the box, not the terminal) — detach before re-wrapping.
         detach_widget(&primary.clone().upcast::<gtk4::Widget>());
         if existing_split == Some(orientation) {
+            let (label_box, label) = self.tab_label_widget(number);
             self.notebook.insert_page(
                 &padded(&primary).upcast::<gtk4::Widget>(),
-                Some(&self.tab_label_widget(number)),
+                Some(&label_box),
                 Some(idx as u32),
             );
             self.notebook.set_current_page(Some(idx as u32));
@@ -242,6 +246,8 @@ impl Workspace {
                 tab.second = None;
                 tab.split = None;
                 tab.paned = None;
+                tab.label = label;
+                tab.label_box = label_box;
             }
             focus_deferred(&primary);
         } else {
@@ -252,9 +258,10 @@ impl Workspace {
             paned.set_start_child(Some(&padded(&primary)));
             paned.set_end_child(Some(&padded(&second)));
             paned.set_position(300);
+            let (label_box, label) = self.tab_label_widget(number);
             self.notebook.insert_page(
                 &paned.clone().upcast::<gtk4::Widget>(),
-                Some(&self.tab_label_widget(number)),
+                Some(&label_box),
                 Some(idx as u32),
             );
             self.notebook.set_current_page(Some(idx as u32));
@@ -262,11 +269,86 @@ impl Workspace {
                 tab.second = Some(second.clone());
                 tab.split = Some(orientation);
                 tab.paned = Some(paned);
+                tab.label = label;
+                tab.label_box = label_box;
             }
             second.start();
             focus_deferred(&primary);
         }
         self.save_workspace();
+    }
+
+    /// Refresh tab labels from each pane's foreground process / OSC title.
+    fn refresh_tab_titles(&self) {
+        for tab in self.tabs.borrow().iter() {
+            let term = match &tab.second {
+                Some(second) if second.has_focus() => second,
+                _ => &tab.primary,
+            };
+            let text = term
+                .imp()
+                .tab_title_text()
+                .unwrap_or_else(|| format!("Shell {}", tab.number));
+            tab.label.set_text(&text);
+            tab.label_box
+                .update_property(&[gtk4::accessible::Property::Label(&text)]);
+        }
+    }
+
+    /// Announce a tab switch (title + position) via the focused terminal.
+    fn announce_tab(&self, idx: usize) {
+        self.refresh_tab_titles();
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.get(idx) else { return };
+        let text = tab.label.text().to_string();
+        let total = tabs.len();
+        drop(tabs);
+        if let Some(term) = self.focused_terminal() {
+            let msg = format!("{text}, tab {} of {total}", idx + 1);
+            // Standard AT-SPI path: move focus to the tab's terminal and
+            // give it that label, so Orca/Linda speak it as the focused
+            // object. The explicit announcement covers readers that
+            // honour gtk_accessible_announce.
+            term.imp().set_accessible_label(&msg);
+            focus_deferred(&term);
+            term.imp().announce_text(&msg);
+            let title = term.imp().current_title();
+            self.window.set_title(title.as_deref().or(Some("Pibble")));
+        }
+    }
+
+    /// Ctrl+Arrow pane navigation within the current tab's split.
+    /// Returns true when focus actually moved (else keys fall through
+    /// to the terminal, e.g. Ctrl+Left word movement in the shell).
+    fn focus_pane(&self, key: gtk4::gdk::Key) -> bool {
+        use gtk4::gdk::Key;
+        let idx = self.current_index();
+        let (primary, second, split) = {
+            let tabs = self.tabs.borrow();
+            let Some(tab) = tabs.get(idx) else {
+                return false;
+            };
+            (tab.primary.clone(), tab.second.clone(), tab.split)
+        };
+        let Some(second) = second else { return false };
+        let focused = self.focused_terminal();
+        let in_second = focused.as_ref() == Some(&second);
+        let horiz = split == Some(gtk4::Orientation::Horizontal);
+        let vert = split == Some(gtk4::Orientation::Vertical);
+        let target = match (key, horiz, vert, in_second) {
+            (Key::Left, true, _, true) => Some(&primary),
+            (Key::Right, true, _, false) => Some(&second),
+            (Key::Up, _, true, true) => Some(&primary),
+            (Key::Down, _, true, false) => Some(&second),
+            _ => None,
+        };
+        match target {
+            Some(t) => {
+                t.grab_focus();
+                true
+            }
+            None => false,
+        }
     }
 
     fn focused_terminal(&self) -> Option<TerminalWidget> {
@@ -481,6 +563,24 @@ fn build_window(app: &gtk4::Application, config: &Config) {
     });
     *state.self_ref.borrow_mut() = Some(Rc::downgrade(&state));
     state.load_lua();
+    {
+        let st = Rc::clone(&state);
+        notebook.connect_switch_page(move |_, _, idx| {
+            st.announce_tab(idx as usize);
+        });
+    }
+    {
+        let weak = Rc::downgrade(&state);
+        glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+            match weak.upgrade() {
+                Some(st) => {
+                    st.refresh_tab_titles();
+                    glib::ControlFlow::Continue
+                }
+                None => glib::ControlFlow::Break,
+            }
+        });
+    }
 
     // Header button wiring.
     {
@@ -635,6 +735,10 @@ fn build_window(app: &gtk4::Application, config: &Config) {
                     st.notebook.set_current_page(Some(next as u32));
                     true
                 }
+                (true, false, false, Key::Left) => st.focus_pane(Key::Left),
+                (true, false, false, Key::Right) => st.focus_pane(Key::Right),
+                (true, false, false, Key::Up) => st.focus_pane(Key::Up),
+                (true, false, false, Key::Down) => st.focus_pane(Key::Down),
                 (_, _, true, Key::Up) => st.goto_command(true),
                 (_, _, true, Key::Down) => st.goto_command(false),
                 _ => false,

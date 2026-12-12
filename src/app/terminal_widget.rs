@@ -44,6 +44,7 @@ struct Inner {
     layout_cache: render::LayoutCache,
     command_blocks: CommandBlocks,
     blink_on: bool,
+    title: Option<String>,
     last_blink: std::time::Instant,
 }
 
@@ -240,6 +241,42 @@ pub mod imp {
             None
         }
 
+        /// Current OSC title for this terminal, if any.
+        pub fn current_title(&self) -> Option<String> {
+            self.inner.borrow().title.clone()
+        }
+
+        /// Tab-title text: foreground process (e.g. "vim") when not the
+        /// shell itself, else the OSC title, else None (caller falls
+        /// back to "Shell N").
+        pub fn tab_title_text(&self) -> Option<String> {
+            let inner = self.inner.borrow();
+            if let Some(sess) = inner.session.as_ref() {
+                if let Some(fg) = sess.foreground_comm() {
+                    let base = fg.rsplit('/').next().unwrap_or(&fg);
+                    if !matches!(
+                        base,
+                        "bash" | "zsh" | "fish" | "sh" | "-bash" | "-zsh" | "-fish"
+                    ) {
+                        return Some(fg);
+                    }
+                }
+            }
+            inner.title.clone().filter(|t| !t.is_empty())
+        }
+
+        /// Update this terminal's AT-SPI label (spoken on focus by
+        /// screen readers such as Orca and Linda).
+        pub fn set_accessible_label(&self, text: &str) {
+            self.obj()
+                .update_property(&[gtk4::accessible::Property::Label(text)]);
+        }
+
+        pub fn announce_text(&self, msg: &str) {
+            self.obj()
+                .announce(msg, gtk4::AccessibleAnnouncementPriority::Medium);
+        }
+
         /// Apply Stage 1 engine-event policy (see `docs/engine-stage-1.md`):
         /// device replies go back to the PTY writer; title changes go to the
         /// window; bell/clipboard/other events are logged under
@@ -254,23 +291,31 @@ pub mod imp {
                         self.write_input(&bytes);
                     }
                     EngineEvent::Title(title) => {
-                        if let Some(window) =
-                            obj.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
-                        {
-                            // Upstream reports an empty OSC 0/2 as Title(""),
-                            // which is a reset in all but name.
-                            if title.is_empty() {
-                                window.set_title(Some("Pibble"));
-                            } else {
-                                window.set_title(Some(&title));
+                        self.inner.borrow_mut().title = if title.is_empty() {
+                            None
+                        } else {
+                            Some(title.clone())
+                        };
+                        if obj.has_focus() {
+                            if let Some(window) =
+                                obj.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
+                            {
+                                window.set_title(Some(if title.is_empty() {
+                                    "Pibble"
+                                } else {
+                                    &title
+                                }));
                             }
                         }
                     }
                     EngineEvent::ResetTitle => {
-                        if let Some(window) =
-                            obj.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
-                        {
-                            window.set_title(Some("Pibble"));
+                        self.inner.borrow_mut().title = None;
+                        if obj.has_focus() {
+                            if let Some(window) =
+                                obj.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
+                            {
+                                window.set_title(Some("Pibble"));
+                            }
                         }
                     }
                     EngineEvent::SemanticMarker {
@@ -774,6 +819,7 @@ pub mod imp {
                     layout_cache: render::LayoutCache::default(),
                     command_blocks: CommandBlocks::new(),
                     blink_on: true,
+                    title: None,
                     last_blink: std::time::Instant::now(),
                 }),
             }
@@ -796,6 +842,25 @@ pub mod imp {
                         w.grab_focus();
                     }
                 });
+            }
+            {
+                let focus = gtk4::EventControllerFocus::new();
+                let weak = obj.downgrade();
+                focus.connect_is_focus_notify(move |ctrl| {
+                    let focused = ctrl.is_focus();
+                    let Some(w) = weak.upgrade() else { return };
+                    if focused {
+                        w.add_css_class("pane-focused");
+                        let title = w.imp().inner.borrow().title.clone();
+                        if let Some(win) = w.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
+                        {
+                            win.set_title(title.as_deref().or(Some("Pibble")));
+                        }
+                    } else {
+                        w.remove_css_class("pane-focused");
+                    }
+                });
+                obj.add_controller(focus);
             }
             obj.set_accessible_role(gtk4::AccessibleRole::Terminal);
             obj.update_property(&[

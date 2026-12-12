@@ -420,6 +420,32 @@ impl Session {
         }
     }
 
+    /// `comm` of the foreground process group leader on the PTY
+    /// (e.g. "vim", "zsh"), via TIOCGPGRP + /proc. None if unavailable.
+    pub fn foreground_comm(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let fd = {
+                let guard = self.master.lock().ok()?;
+                guard.as_ref()?.as_raw_fd()?
+            };
+            let mut pgid: libc::pid_t = 0;
+            let rc = unsafe { libc::ioctl(fd, libc::TIOCGPGRP, &mut pgid) };
+            if rc != 0 || pgid <= 0 {
+                return None;
+            }
+            let comm = std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok()?;
+            let comm = comm.trim().to_string();
+            if comm.is_empty() {
+                None
+            } else {
+                Some(comm)
+            }
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
     pub fn has_exited(&self) -> bool {
         self.exited.load(Ordering::SeqCst)
     }

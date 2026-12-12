@@ -92,3 +92,13 @@ window.pibble {
     outline: 2px solid @pibble_accent;
     outline-offset: -2px;
 }
+
+/* Pane focus indication: the focused terminal is full-opacity with an
+   accent outline; unfocused panes recede slightly. */
+.pibble-terminal {
+    opacity: 0.78;
+}
+.pibble-terminal.pane-focused {
+    opacity: 1;
+    box-shadow: inset 0 0 0 2px @pibble_accent;
+}
