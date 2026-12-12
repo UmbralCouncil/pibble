@@ -74,7 +74,7 @@ in the app):
 Exit gate per protocol: capability-advertisement truthfulness (TERM/DA),
 caps enforced, no unbounded allocations from protocol payloads (fuzzed).
 
-## Phase 4 — The actual terminal environment
+## Phase 4 — The actual terminal environment (done 2026-12-12 v1: tabs, one-level splits, persistence, search, navigation, palette, Lua — see `phase-4.md`)
 
 The multiplexed workspace (our `pibble-mux` from the architecture doc):
 

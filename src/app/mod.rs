@@ -1,14 +1,22 @@
-//! GTK application lifecycle: one main window hosting one terminal widget.
-//! Multiplexing (tabs/panes) is a later milestone.
+//! GTK application: main window with tabbed/split terminal workspace.
+//!
+//! Workspace layout (Phase 4 v1): a `GtkNotebook` of tabs; each tab is a
+//! single terminal or one `GtkPaned` split (side-by-side or stacked,
+//! one level). Layout (tab count + split orientations) persists to
+//! `workspace.toml` — layout only, never process state.
 
 pub mod command_blocks;
 pub mod keys;
+pub mod lua_actions;
 pub mod terminal_widget;
 
 use crate::config::Config;
 use gtk4::glib;
+use gtk4::glib::subclass::prelude::*;
 use gtk4::prelude::*;
+use std::cell::RefCell;
 use std::process::ExitCode;
+use std::rc::Rc;
 use terminal_widget::TerminalWidget;
 
 const APP_ID: &str = "org.pibble.Pibble";
@@ -17,16 +25,284 @@ pub fn run() -> ExitCode {
     let config = Config::load();
     let app = gtk4::Application::new(Some(APP_ID), gtk4::gio::ApplicationFlags::empty());
     let exit_config = config.clone();
-
     app.connect_activate(move |app| {
         build_window(app, &exit_config);
     });
-    app.connect_shutdown(|_| {
-        // Session termination is handled at window close; child processes
-        // are killed there. Nothing global to tear down in Phase 1.
-    });
-
     app.run_with_args::<&str>(&[]).into()
+}
+
+struct TabPage {
+    number: usize,
+    primary: TerminalWidget,
+    second: Option<TerminalWidget>,
+    split: Option<gtk4::Orientation>,
+}
+
+#[derive(Clone)]
+enum PaletteAction {
+    Builtin(usize),
+    Lua(String),
+}
+
+struct Workspace {
+    config: Config,
+    window: gtk4::ApplicationWindow,
+    notebook: gtk4::Notebook,
+    tabs: RefCell<Vec<TabPage>>,
+    tab_counter: RefCell<usize>,
+    search_bar: gtk4::Box,
+    search_entry: gtk4::SearchEntry,
+    palette: gtk4::Popover,
+    palette_list: gtk4::ListBox,
+    palette_actions: RefCell<Vec<PaletteAction>>,
+    lua: RefCell<Option<lua_actions::LuaActions>>,
+}
+
+impl Workspace {
+    fn make_terminal(&self) -> TerminalWidget {
+        let term: TerminalWidget = glib::Object::new();
+        term.configure(self.config.clone());
+        term.set_layout_manager(Some(gtk4::BinLayout::new()));
+        term.set_hexpand(true);
+        term.set_vexpand(true);
+        term
+    }
+
+    fn tab_label(number: usize) -> gtk4::Label {
+        gtk4::Label::new(Some(&format!("Shell {number}")))
+    }
+
+    fn new_tab(&self, split: Option<gtk4::Orientation>) {
+        let number = {
+            let mut c = self.tab_counter.borrow_mut();
+            *c += 1;
+            *c
+        };
+        let primary = self.make_terminal();
+        let (root, second) = match split {
+            Some(orientation) => {
+                let second = self.make_terminal();
+                let paned = gtk4::Paned::new(orientation);
+                paned.set_hexpand(true);
+                paned.set_vexpand(true);
+                paned.set_hexpand(true);
+                paned.set_vexpand(true);
+                paned.set_start_child(Some(&primary));
+                paned.set_end_child(Some(&second));
+                paned.set_position(300);
+                (paned.upcast::<gtk4::Widget>(), Some(second))
+            }
+            None => (primary.clone().upcast::<gtk4::Widget>(), None),
+        };
+        let page = self
+            .notebook
+            .append_page(&root, Some(&Self::tab_label(number)));
+        self.tabs.borrow_mut().push(TabPage {
+            number,
+            primary: primary.clone(),
+            second,
+            split,
+        });
+        if let Some(second) = &self.tabs.borrow().last().unwrap().second {
+            second.start();
+        }
+        primary.start();
+        self.notebook.set_current_page(Some(page));
+        primary.grab_focus();
+        self.save_workspace();
+    }
+
+    fn current_index(&self) -> usize {
+        self.notebook
+            .current_page()
+            .map(|p| p as usize)
+            .unwrap_or(0)
+    }
+
+    fn close_current_tab(&self) {
+        if self.tabs.borrow().len() <= 1 {
+            self.window.close();
+            return;
+        }
+        let idx = self.current_index().min(self.tabs.borrow().len() - 1);
+        self.notebook.remove_page(Some(idx as u32));
+        let tab = self.tabs.borrow_mut().remove(idx);
+        tab.primary.terminate();
+        if let Some(second) = &tab.second {
+            second.terminate();
+        }
+        self.save_workspace();
+    }
+
+    fn replace_page(&self, idx: usize, root: &gtk4::Widget, number: usize) {
+        self.notebook.remove_page(Some(idx as u32));
+        self.notebook
+            .insert_page(root, Some(&Self::tab_label(number)), Some(idx as u32));
+        self.notebook.set_current_page(Some(idx as u32));
+    }
+
+    fn toggle_split(&self, orientation: gtk4::Orientation) {
+        let idx = self.current_index();
+        let (number, primary, existing_second, existing_split) = {
+            let tabs = self.tabs.borrow();
+            let Some(tab) = tabs.get(idx) else { return };
+            (
+                tab.number,
+                tab.primary.clone(),
+                tab.second.clone(),
+                tab.split,
+            )
+        };
+        if existing_split == Some(orientation) {
+            // Unsplit.
+            if let Some(second) = &existing_second {
+                second.terminate();
+            }
+            self.replace_page(idx, &primary.clone().upcast::<gtk4::Widget>(), number);
+            if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
+                tab.second = None;
+                tab.split = None;
+            }
+            primary.grab_focus();
+        } else {
+            // Fresh split in the requested orientation (replacing any
+            // existing second pane — one split level in v1).
+            if let Some(second) = &existing_second {
+                second.terminate();
+            }
+            let second = self.make_terminal();
+            let paned = gtk4::Paned::new(orientation);
+            paned.set_hexpand(true);
+            paned.set_vexpand(true);
+            // Unparent the primary from its notebook page FIRST — GTK
+            // refuses to reparent a widget that still has a parent.
+            self.notebook.remove_page(Some(idx as u32));
+            paned.set_start_child(Some(&primary));
+            paned.set_end_child(Some(&second));
+            paned.set_position(300);
+            self.notebook.insert_page(
+                &paned.clone().upcast::<gtk4::Widget>(),
+                Some(&Self::tab_label(number)),
+                Some(idx as u32),
+            );
+            self.notebook.set_current_page(Some(idx as u32));
+            if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
+                tab.second = Some(second.clone());
+                tab.split = Some(orientation);
+            }
+            second.start();
+            primary.grab_focus();
+        }
+        self.save_workspace();
+    }
+
+    fn focused_terminal(&self) -> Option<TerminalWidget> {
+        let mut widget =
+            gtk4::prelude::GtkWindowExt::focus(self.window.upcast_ref::<gtk4::Window>());
+        while let Some(w) = widget {
+            if let Ok(term) = w.clone().dynamic_cast::<TerminalWidget>() {
+                return Some(term);
+            }
+            widget = w.parent();
+        }
+        self.tabs
+            .borrow()
+            .get(self.current_index())
+            .map(|t| t.primary.clone())
+    }
+
+    fn show_search(&self, show: bool) {
+        self.search_bar.set_visible(show);
+        if show {
+            self.search_entry.grab_focus();
+        } else if let Some(term) = self.focused_terminal() {
+            term.grab_focus();
+        }
+    }
+
+    fn find(&self, backwards: bool) {
+        let needle = self.search_entry.text().to_string();
+        if let Some(term) = self.focused_terminal() {
+            term.imp().find_next(&needle, backwards);
+        }
+    }
+
+    fn goto_command(&self, backwards: bool) -> bool {
+        match self.focused_terminal() {
+            Some(term) => term.imp().goto_command(backwards),
+            None => false,
+        }
+    }
+
+    fn copy_focused(&self) {
+        if let Some(term) = self.focused_terminal() {
+            term.imp().copy_selection();
+        }
+    }
+
+    fn save_workspace(&self) {
+        let Some(path) = Config::workspace_path() else {
+            return;
+        };
+        let mut content = String::new();
+        for (i, tab) in self.tabs.borrow().iter().enumerate() {
+            let split = match tab.split {
+                None => "none",
+                Some(gtk4::Orientation::Horizontal) => "horizontal",
+                Some(gtk4::Orientation::Vertical) => "vertical",
+                _ => "none",
+            };
+            content.push_str(&format!("tab{i}={split}\n"));
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&path, content) {
+            eprintln!("[pibble] failed to save workspace: {e}");
+        }
+    }
+
+    fn load_workspace_splits() -> Vec<Option<gtk4::Orientation>> {
+        let Some(path) = Config::workspace_path() else {
+            return vec![None];
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return vec![None];
+        };
+        let mut tabs: Vec<(usize, Option<gtk4::Orientation>)> = Vec::new();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let Some(idx) = key
+                .trim()
+                .strip_prefix("tab")
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let split = match value.trim() {
+                "horizontal" => Some(gtk4::Orientation::Horizontal),
+                "vertical" => Some(gtk4::Orientation::Vertical),
+                _ => None,
+            };
+            tabs.push((idx, split));
+        }
+        if tabs.is_empty() {
+            return vec![None];
+        }
+        tabs.sort_by_key(|(i, _)| *i);
+        tabs.into_iter().map(|(_, s)| s).collect()
+    }
+
+    fn terminate_all(&self) {
+        for tab in self.tabs.borrow().iter() {
+            tab.primary.terminate();
+            if let Some(second) = &tab.second {
+                second.terminate();
+            }
+        }
+    }
 }
 
 fn build_window(app: &gtk4::Application, config: &Config) {
@@ -42,24 +318,286 @@ fn build_window(app: &gtk4::Application, config: &Config) {
     header.set_title_widget(Some(&gtk4::Label::new(Some("Pibble"))));
     window.set_titlebar(Some(&header));
 
-    let terminal: TerminalWidget = glib::Object::new();
-    terminal.configure(config.clone());
-    terminal.set_layout_manager(Some(gtk4::BinLayout::new()));
-    window.set_child(Some(&terminal));
-    window.set_default_size(760, 480);
+    let new_btn = gtk4::Button::with_label("+ Tab");
+    let split_btn = gtk4::Button::with_label("Split");
+    let search_btn = gtk4::Button::with_label("Search");
+    let palette_btn = gtk4::Button::with_label("Commands");
+    header.pack_start(&new_btn);
+    header.pack_start(&split_btn);
+    header.pack_start(&search_btn);
+    header.pack_start(&palette_btn);
 
-    // Clean shutdown: kill the shell child when the window closes so no
-    // orphaned process is left behind.
-    let term_for_close = terminal.clone();
-    window.connect_close_request(move |_| {
-        if terminal_widget::debug_enabled() {
-            eprintln!("[pibble] close-request received");
-        }
-        term_for_close.terminate();
-        glib::Propagation::Proceed
+    let notebook = gtk4::Notebook::new();
+    notebook.set_show_border(false);
+    notebook.set_hexpand(true);
+    notebook.set_vexpand(true);
+
+    // Search bar (hidden until Ctrl+Shift+F / Search button).
+    let search_entry = gtk4::SearchEntry::new();
+    search_entry.set_hexpand(true);
+    let prev_btn = gtk4::Button::with_label("Previous");
+    let next_btn = gtk4::Button::with_label("Next");
+    let close_btn = gtk4::Button::with_label("Close");
+    let search_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    search_bar.append(&search_entry);
+    search_bar.append(&prev_btn);
+    search_bar.append(&next_btn);
+    search_bar.append(&close_btn);
+    search_bar.set_visible(false);
+
+    let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    root_box.append(&notebook);
+    root_box.append(&search_bar);
+    window.set_child(Some(&root_box));
+    window.set_default_size(900, 540);
+
+    // Command palette popover.
+    let palette = gtk4::Popover::new();
+    palette.set_parent(&palette_btn);
+    let list = gtk4::ListBox::new();
+    for label in [
+        "New Tab (Ctrl+Shift+T)",
+        "Close Tab (Ctrl+Shift+W)",
+        "Split Side by Side (Ctrl+Shift+S)",
+        "Split Stacked (Ctrl+Shift+H)",
+        "Search (Ctrl+Shift+F)",
+        "Previous Command (Alt+Up)",
+        "Next Command (Alt+Down)",
+        "Copy Selection (Ctrl+Shift+C)",
+    ] {
+        let row = gtk4::ListBoxRow::new();
+        row.set_child(Some(&gtk4::Label::new(Some(label))));
+        list.append(&row);
+    }
+    palette.set_child(Some(&list));
+
+    let state = Rc::new(Workspace {
+        config: config.clone(),
+        window: window.clone(),
+        notebook: notebook.clone(),
+        tabs: RefCell::new(Vec::new()),
+        tab_counter: RefCell::new(0),
+        search_bar: search_bar.clone(),
+        search_entry: search_entry.clone(),
+        palette: palette.clone(),
+        palette_list: list.clone(),
+        palette_actions: RefCell::new((0..8).map(PaletteAction::Builtin).collect()),
+        lua: RefCell::new(None),
     });
+    state.load_lua();
+
+    // Header button wiring.
+    {
+        let st = Rc::clone(&state);
+        new_btn.connect_clicked(move |_| st.new_tab(None));
+    }
+    {
+        let st = Rc::clone(&state);
+        split_btn.connect_clicked(move |_| st.toggle_split(gtk4::Orientation::Horizontal));
+    }
+    {
+        let st = Rc::clone(&state);
+        let shown = Rc::new(std::cell::Cell::new(false));
+        search_btn.connect_clicked(move |_| {
+            let next = !shown.get();
+            shown.set(next);
+            st.show_search(next);
+        });
+        // Keep the toggle state in sync when hidden via shortcut/Escape:
+        // (show_search is also called from the key handler; the button
+        // simply toggles its own flag and re-shows when out of sync.)
+    }
+    {
+        let st = Rc::clone(&state);
+        palette_btn.connect_clicked(move |_| {
+            let _ = &st;
+            // popdown/popup toggle handled below via palette ref clone
+        });
+    }
+    {
+        let pal = palette.clone();
+        palette_btn.connect_clicked(move |_| {
+            if pal.is_visible() {
+                pal.popdown();
+            } else {
+                pal.popup();
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        list.connect_row_activated(move |_, row| {
+            st.palette.popdown();
+            let action = st
+                .palette_actions
+                .borrow()
+                .get(row.index().max(0) as usize)
+                .cloned();
+            match action {
+                Some(PaletteAction::Builtin(0)) => st.new_tab(None),
+                Some(PaletteAction::Builtin(1)) => st.close_current_tab(),
+                Some(PaletteAction::Builtin(2)) => st.toggle_split(gtk4::Orientation::Horizontal),
+                Some(PaletteAction::Builtin(3)) => st.toggle_split(gtk4::Orientation::Vertical),
+                Some(PaletteAction::Builtin(4)) => st.show_search(true),
+                Some(PaletteAction::Builtin(5)) => {
+                    st.goto_command(true);
+                }
+                Some(PaletteAction::Builtin(6)) => {
+                    st.goto_command(false);
+                }
+                Some(PaletteAction::Builtin(7)) => st.copy_focused(),
+                Some(PaletteAction::Lua(name)) => {
+                    if let Some(lua) = st.lua.borrow().as_ref() {
+                        if let Err(e) = lua.call(&name) {
+                            eprintln!("[pibble] {e}");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        search_entry.connect_activate(move |_| st.find(false));
+    }
+    {
+        let st = Rc::clone(&state);
+        search_entry.connect_search_changed(move |entry| {
+            let needle = entry.text().to_string();
+            if !needle.is_empty() {
+                if let Some(term) = st.focused_terminal() {
+                    term.imp().find_next(&needle, false);
+                }
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        prev_btn.connect_clicked(move |_| st.find(true));
+    }
+    {
+        let st = Rc::clone(&state);
+        next_btn.connect_clicked(move |_| st.find(false));
+    }
+    {
+        let st = Rc::clone(&state);
+        close_btn.connect_clicked(move |_| st.show_search(false));
+    }
+    {
+        // Escape in the search entry closes the bar.
+        let st = Rc::clone(&state);
+        let esc = gtk4::EventControllerKey::new();
+        esc.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk4::gdk::Key::Escape {
+                st.show_search(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        search_entry.add_controller(esc);
+    }
+
+    // Window-level shortcuts (capture phase, before the terminal widget).
+    {
+        let st = Rc::clone(&state);
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            use gtk4::gdk::Key;
+            use gtk4::gdk::ModifierType;
+            let ctrl = mods.contains(ModifierType::CONTROL_MASK);
+            let shift = mods.contains(ModifierType::SHIFT_MASK);
+            let alt = mods.contains(ModifierType::ALT_MASK);
+            let handled = match (ctrl, shift, alt, key) {
+                (true, true, _, Key::t) | (true, true, _, Key::T) => {
+                    st.new_tab(None);
+                    true
+                }
+                (true, true, _, Key::w) | (true, true, _, Key::W) => {
+                    st.close_current_tab();
+                    true
+                }
+                (true, true, _, Key::s) | (true, true, _, Key::S) => {
+                    st.toggle_split(gtk4::Orientation::Horizontal);
+                    true
+                }
+                (true, true, _, Key::h) | (true, true, _, Key::H) => {
+                    st.toggle_split(gtk4::Orientation::Vertical);
+                    true
+                }
+                (true, true, _, Key::f) | (true, true, _, Key::F) => {
+                    st.show_search(true);
+                    true
+                }
+                (true, true, _, Key::p) | (true, true, _, Key::P) => {
+                    if st.palette.is_visible() {
+                        st.palette.popdown();
+                    } else {
+                        st.palette.popup();
+                    }
+                    true
+                }
+                (true, _, _, Key::Tab) => {
+                    let next = (st.current_index() + 1) % st.tabs.borrow().len().max(1);
+                    st.notebook.set_current_page(Some(next as u32));
+                    true
+                }
+                (_, _, true, Key::Up) => st.goto_command(true),
+                (_, _, true, Key::Down) => st.goto_command(false),
+                _ => false,
+            };
+            if handled {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        window.add_controller(keys);
+    }
+
+    // Clean shutdown: terminate every shell child on window close.
+    {
+        let st = Rc::clone(&state);
+        window.connect_close_request(move |_| {
+            if terminal_widget::debug_enabled() {
+                eprintln!("[pibble] close-request received");
+            }
+            st.terminate_all();
+            glib::Propagation::Proceed
+        });
+    }
 
     window.present();
-    terminal.start();
-    terminal.grab_focus();
+
+    // Restore workspace layout (tabs/splits), at least one tab.
+    for split in Workspace::load_workspace_splits() {
+        state.new_tab(split);
+    }
+    if state.tabs.borrow().is_empty() {
+        state.new_tab(None);
+    }
+}
+
+impl Workspace {
+    fn load_lua(self: &Rc<Self>) {
+        let Some(path) = self.config.lua_actions.clone() else {
+            return;
+        };
+        match lua_actions::LuaActions::load(&path, self) {
+            Ok(lua) => {
+                for name in lua.names().to_vec() {
+                    let row = gtk4::ListBoxRow::new();
+                    row.set_child(Some(&gtk4::Label::new(Some(&format!("Lua: {name}")))));
+                    self.palette_list.append(&row);
+                    self.palette_actions
+                        .borrow_mut()
+                        .push(PaletteAction::Lua(name));
+                }
+                *self.lua.borrow_mut() = Some(lua);
+            }
+            Err(e) => eprintln!("[pibble] failed to load lua actions: {e}"),
+        }
+    }
 }

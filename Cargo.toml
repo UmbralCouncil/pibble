@@ -19,6 +19,7 @@ libc = "0.2"
 vte = { version = "=0.15.0", features = ["ansi"] }
 unicode-width = "0.2"
 base64 = "0.22"
+mlua = { version = "0.10", features = ["lua54", "vendored"] }
 gtk4 = { version = "0.10", features = ["v4_16"] }
 
 [profile.release]

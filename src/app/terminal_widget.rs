@@ -296,7 +296,7 @@ pub mod imp {
             }
         }
 
-        fn write_input(&self, bytes: &[u8]) {
+        pub fn write_input(&self, bytes: &[u8]) {
             if debug_enabled() {
                 eprintln!(
                     "[pibble] write {} bytes: {:?}",
@@ -308,6 +308,104 @@ pub mod imp {
             if let Some(session) = inner.session.as_ref() {
                 session.write(bytes);
             }
+        }
+
+        /// Scroll so the line containing char `offset` is visible.
+        fn scroll_to_offset(&self, inner: &mut Inner, offset: usize) {
+            let text = inner.text();
+            let line = accessibility::line_of_offset(&text, offset as u32);
+            let total = inner.term.total_lines();
+            let rows = inner.term.rows();
+            let history = inner.term.history_size();
+            let desired_top = line.min(total.saturating_sub(rows));
+            inner.scroll_offset = (total - rows - desired_top).min(history);
+        }
+
+        /// Find the next (or previous) occurrence of `needle` in the text
+        /// projection, wrapping around. Selects the match and scrolls it
+        /// into view. Returns true when found.
+        pub fn find_next(&self, needle: &str, backwards: bool) -> bool {
+            if needle.is_empty() {
+                return false;
+            }
+            let mut inner = self.inner.borrow_mut();
+            let text = inner.text();
+            let hay: Vec<char> = text.chars().collect();
+            let needle_chars: Vec<char> = needle.chars().collect();
+            if needle_chars.is_empty() || needle_chars.len() > hay.len() {
+                return false;
+            }
+            let (sel_start, sel_end) = inner.selection.unwrap_or_else(|| {
+                let c = inner.term.caret_offset() as usize;
+                (c, c)
+            });
+            let found: Option<usize> = if backwards {
+                let from = sel_start.min(hay.len());
+                (0..from)
+                    .rev()
+                    .find(|&i| hay[i..].starts_with(&needle_chars))
+                    .or_else(|| {
+                        (from..=hay.len() - needle_chars.len())
+                            .rev()
+                            .find(|&i| hay[i..].starts_with(&needle_chars))
+                    })
+            } else {
+                let from = sel_end.min(hay.len());
+                (from..=hay.len() - needle_chars.len())
+                    .find(|&i| hay[i..].starts_with(&needle_chars))
+                    .or_else(|| {
+                        (0..from.min(hay.len() - needle_chars.len() + 1))
+                            .find(|&i| hay[i..].starts_with(&needle_chars))
+                    })
+            };
+            let Some(start) = found else { return false };
+            inner.selection = Some((start, start + needle_chars.len()));
+            inner.drag_anchor = None;
+            self.scroll_to_offset(&mut inner, start);
+            drop(inner);
+            self.obj().queue_draw();
+            if let Ok(at) = self.obj().clone().dynamic_cast::<gtk4::AccessibleText>() {
+                at.update_selection_bound();
+            }
+            true
+        }
+
+        /// Jump to the previous/next command block (OSC 133) prompt.
+        pub fn goto_command(&self, backwards: bool) -> bool {
+            let mut inner = self.inner.borrow_mut();
+            let caret = inner.term.caret_offset() as usize;
+            let target = if backwards {
+                inner.command_blocks.prev_prompt_before(caret)
+            } else {
+                inner
+                    .command_blocks
+                    .next_prompt_after(caret.saturating_sub(1))
+            };
+            let Some(target) = target else { return false };
+            let text = inner.text();
+            let line = accessibility::line_of_offset(&text, target as u32);
+            let (ls, le) = accessibility::line_range(&text, line);
+            inner.selection = Some((ls as usize, le as usize));
+            inner.drag_anchor = None;
+            let exit_code = inner
+                .command_blocks
+                .blocks()
+                .iter()
+                .find(|b| b.prompt_start == target)
+                .and_then(|b| b.exit_code);
+            self.scroll_to_offset(&mut inner, target);
+            drop(inner);
+            self.obj().queue_draw();
+            if let Ok(at) = self.obj().clone().dynamic_cast::<gtk4::AccessibleText>() {
+                at.update_selection_bound();
+            }
+            let msg = match exit_code {
+                Some(code) => format!("Command prompt, line {}, exit code {code}", line + 1),
+                None => format!("Command prompt, line {}", line + 1),
+            };
+            self.obj()
+                .announce(&msg, gtk4::AccessibleAnnouncementPriority::Medium);
+            true
         }
 
         fn scroll_lines(&self, delta: i32) {
@@ -332,10 +430,15 @@ pub mod imp {
 
         fn ensure_metrics(&self) {
             let mut inner = self.inner.borrow_mut();
-            if inner.cell_w == 0.0 {
+            if inner.cell_w <= 1.0 {
+                // Pre-realize measurement can return ~0 (no font context
+                // yet); retry until a real size is measurable instead of
+                // clamping to 1x1 forever (blank-terminal bug in tabs).
                 let (w, h) = render::measure_cell(&obj_upcast(self), &inner.font.clone());
-                inner.cell_w = w;
-                inner.cell_h = h;
+                if w > 1.0 && h > 1.0 {
+                    inner.cell_w = w;
+                    inner.cell_h = h;
+                }
             }
         }
 
@@ -349,10 +452,12 @@ pub mod imp {
 
         fn point_to_offset(&self, x: f64, y: f64) -> usize {
             let mut inner = self.inner.borrow_mut();
-            if inner.cell_w == 0.0 {
+            if inner.cell_w <= 1.0 {
                 let (w, h) = render::measure_cell(&obj_upcast(self), &inner.font.clone());
-                inner.cell_w = w;
-                inner.cell_h = h;
+                if w > 1.0 && h > 1.0 {
+                    inner.cell_w = w;
+                    inner.cell_h = h;
+                }
             }
             let col = (x.max(0.0) / inner.cell_w) as usize;
             let row = (y.max(0.0) / inner.cell_h) as usize;
@@ -384,7 +489,7 @@ pub mod imp {
             Some(accessibility::slice_chars(&text, s as u32, e as u32))
         }
 
-        fn copy_selection(&self) {
+        pub fn copy_selection(&self) {
             if let Some(text) = self.selected_text() {
                 if let Some(display) = gdk::Display::default() {
                     display.clipboard().set_text(&text);
@@ -518,6 +623,8 @@ pub mod imp {
                 let weak = obj.downgrade();
                 obj.connect_realize(move |_| {
                     if let Some(w) = weak.upgrade() {
+                        w.imp().inner.borrow_mut().cell_w = 0.0;
+                        w.queue_resize();
                         w.grab_focus();
                     }
                 });
@@ -649,6 +756,19 @@ pub mod imp {
     impl WidgetImpl for TerminalWidgetImp {
         fn snapshot(&self, gtk_snapshot: &gtk4::Snapshot) {
             self.ensure_metrics();
+            if debug_enabled() {
+                let inner = self.inner.borrow();
+                eprintln!(
+                    "[pibble] snapshot alloc={}x{} cell={:.1}x{:.1} cols={} rows={} hist={}",
+                    self.obj().width(),
+                    self.obj().height(),
+                    inner.cell_w,
+                    inner.cell_h,
+                    inner.term.columns(),
+                    inner.term.rows(),
+                    inner.term.history_size()
+                );
+            }
             // Fill the whole allocation first so leftover pixels (allocation not
             // a whole number of cells) show the theme background, not the
             // window's default background.
@@ -694,8 +814,13 @@ pub mod imp {
             self.ensure_metrics();
             let inner = self.inner.borrow();
             let (cols, rows) = (inner.term.columns(), inner.term.rows());
-            let w = (cols as f64 * inner.cell_w) as i32;
-            let h = (rows as f64 * inner.cell_h) as i32;
+            let (cw, ch) = if inner.cell_w > 1.0 {
+                (inner.cell_w, inner.cell_h)
+            } else {
+                (8.0, 16.0) // pre-realize fallback; corrected on realize
+            };
+            let w = (cols as f64 * cw) as i32;
+            let h = (rows as f64 * ch) as i32;
             match orientation {
                 gtk4::Orientation::Horizontal => (w, w, -1, -1),
                 gtk4::Orientation::Vertical => (h, h, -1, -1),

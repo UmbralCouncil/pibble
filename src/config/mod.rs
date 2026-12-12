@@ -18,6 +18,9 @@ pub struct Config {
     /// Allow applications to read/write the clipboard via OSC 52.
     /// Default false (deny); see docs/phase-3.md.
     pub clipboard_from_apps: bool,
+    /// Optional Lua actions file (Phase 4). Same trust level as shell rc
+    /// files: it is the user's own config code, not a sandbox boundary.
+    pub lua_actions: Option<String>,
 }
 
 impl Default for Config {
@@ -29,11 +32,16 @@ impl Default for Config {
             scrollback: 20_000,
             shell: None,
             clipboard_from_apps: false,
+            lua_actions: None,
         }
     }
 }
 
 impl Config {
+    pub fn workspace_path() -> Option<PathBuf> {
+        Self::config_path().map(|p| p.with_file_name("workspace.toml"))
+    }
+
     pub fn config_path() -> Option<PathBuf> {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
@@ -72,6 +80,7 @@ impl Config {
             match key {
                 "font" if !value.is_empty() => config.font = value.to_string(),
                 "shell" if !value.is_empty() => config.shell = Some(value.to_string()),
+                "lua_actions" if !value.is_empty() => config.lua_actions = Some(value.to_string()),
                 "columns" => match value.parse::<u16>() {
                     Ok(v) if v > 0 => config.columns = v,
                     _ => eprintln!("pibble config: invalid columns: {value:?}"),

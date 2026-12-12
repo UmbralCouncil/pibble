@@ -9,6 +9,7 @@ Updated 2026-12-12.
 | Renderer benchmark spike | CPU snapshot and paint interval baselines | Cairo/GL/Vulkan, scrolling, Unicode, textures, four panes; no presentation timestamps or real GPU latency |
 | Terminal engine and PTY spike | Basic state, Bash/Zsh PTY, Unicode and bounded history passed | `nix build .#default` and `./result/bin/pibble-terminal-spike`; Fish, job control and ZWJ cluster handling unresolved |
 | Phase 1 application foundation | Implemented (single-window terminal) | Root crate (`src/…`); `nix build .#default` builds `./result/bin/pibble`; GUI smoke-tested under Xvfb; AT-SPI text/caret verified via pyatspi. See [Phase 1 record](phase-1.md). Orca acceptance gate still open. |
+| Phase 4 terminal environment | Implemented (v1) | Tabs, one-level splits, workspace_layout persistence, search, OSC 133 navigation, palette, Lua actions. See [Phase 4 record](phase-4.md). |
 | Phase 3 modern protocols | Implemented (subset) | OSC 133 + command index, OSC 8 hyperlinks, clipboard policy, kitty keyboard subset, sync output; graphics payloads inert. See [Phase 3 record](phase-3.md). |
 | Phase 2 engine Stages 0–2 | Implemented (not default) | Pibble-owned grid/engine is the only engine (alacritty removed). See [Phase 2 record](phase-2.md). |
 | Phase 1.1 hardening | Implemented | Bounded PTY channels + ordering fix, descendant termination, correctness test expansion, snapshot line-length cache, bench numbers recorded. See [Phase 1.1 record](phase-1.1.md). Layout cache: no measurable benefit claimed. |

@@ -67,6 +67,7 @@
             xorg-server
             xprop
             dbus
+            imagemagick
             (python3.withPackages (ps: [ ps.pyatspi ps.pygobject3 ]))
           ];
         };

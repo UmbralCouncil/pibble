@@ -33,6 +33,10 @@ and in the vendored files before landing.
 - unicode-width (direct dependency since Phase 2) — MIT License OR
   Apache License 2.0.
 
+- mlua 0.10 with vendored Lua 5.4 (since Phase 4) — MIT License;
+  vendored Lua itself is under the Lua License (zlib-style,
+  https://www.lua.org/license.html).
+
 - base64 (direct dependency since Phase 2) — MIT License OR
   Apache License 2.0.
 
