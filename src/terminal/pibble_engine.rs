@@ -1955,6 +1955,20 @@ impl TerminalEngine for PibbleEngine {
         self.keyboard_modes
     }
 
+    fn mouse_reporting(&self) -> bool {
+        self.private_modes.contains(&1000)
+            || self.private_modes.contains(&1002)
+            || self.private_modes.contains(&1003)
+    }
+    fn sgr_mouse(&self) -> bool {
+        self.private_modes.contains(&1006)
+    }
+    fn mouse_motion_reporting(&self) -> bool {
+        self.private_modes.contains(&1002) || self.private_modes.contains(&1003)
+    }
+    fn on_alternate_screen(&self) -> bool {
+        self.on_alt
+    }
     fn focus_reporting(&self) -> bool {
         self.private_mode_state(1004) == 1
     }

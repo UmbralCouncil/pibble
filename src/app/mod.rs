@@ -182,16 +182,11 @@ fn padded(term: &TerminalWidget, scrollbar: &gtk4::Scrollbar) -> gtk4::Box {
     b.set_margin_bottom(6);
     b.append(term);
     b.append(scrollbar);
-    // Clicks on the card margin focus the terminal inside (the widget's
-    // own click gesture only fires inside its allocation).
-    let click = gtk4::GestureClick::new();
-    let weak = term.downgrade();
-    click.connect_pressed(move |_, _, _, _| {
-        if let Some(t) = weak.upgrade() {
-            t.grab_focus();
-        }
-    });
-    b.add_controller(click);
+    // NOTE: no gesture controller on the card box: a parent-box
+    // GestureClick was observed claiming pointer sequences ahead of
+    // the terminal's own click/motion controllers (dead clicks in
+    // Xvfb smokes). Margin clicks are rare (6px); the terminal's own
+    // gesture handles the area that matters.
     b
 }
 
@@ -632,8 +627,8 @@ impl Workspace {
             // object. The explicit announcement covers readers that
             // honour gtk_accessible_announce.
             term.imp().set_accessible_label(&msg);
+            term.imp().set_focus_announce(msg);
             focus_deferred(&term);
-            term.imp().announce_text(&msg);
             let title = term.imp().current_title();
             self.window.set_title(title.as_deref().or(Some("Pibble")));
         }

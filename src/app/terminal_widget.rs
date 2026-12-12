@@ -45,8 +45,11 @@ struct Inner {
     command_blocks: CommandBlocks,
     blink_on: bool,
     last_pointer: (f64, f64),
+    mouse_forwarded: bool,
+    mouse_dragging: bool,
     scroll_adj: Option<gtk4::Adjustment>,
     title: Option<String>,
+    focus_announce: Option<String>,
     last_blink: std::time::Instant,
 }
 
@@ -273,6 +276,13 @@ pub mod imp {
         pub fn set_accessible_label(&self, text: &str) {
             self.obj()
                 .update_property(&[gtk4::accessible::Property::Label(text)]);
+        }
+
+        /// Queue a one-shot announcement for the next focus gain
+        /// (used by tab switching so focus + announcement don't
+        /// double-speak).
+        pub fn set_focus_announce(&self, msg: String) {
+            self.inner.borrow_mut().focus_announce = Some(msg);
         }
 
         pub fn announce_text(&self, msg: &str) {
@@ -682,6 +692,21 @@ pub mod imp {
             total.saturating_sub(rows + scroll)
         }
 
+        /// 1-based (col, row) cell coordinates for mouse reports.
+        fn point_to_cell(&self, x: f64, y: f64) -> (i32, i32) {
+            let mut inner = self.inner.borrow_mut();
+            if inner.cell_w <= 1.0 {
+                let (w, h) = render::measure_cell(&obj_upcast(self), &inner.font.clone());
+                if w > 1.0 && h > 1.0 {
+                    inner.cell_w = w;
+                    inner.cell_h = h;
+                }
+            }
+            let col = (((x.max(0.0) / inner.cell_w.max(1.0)) as i32) + 1).clamp(1, 223);
+            let row = (((y.max(0.0) / inner.cell_h.max(1.0)) as i32) + 1).clamp(1, 223);
+            (col, row)
+        }
+
         fn point_to_offset(&self, x: f64, y: f64) -> usize {
             let mut inner = self.inner.borrow_mut();
             if inner.cell_w <= 1.0 {
@@ -911,8 +936,11 @@ pub mod imp {
                     command_blocks: CommandBlocks::new(),
                     blink_on: true,
                     last_pointer: (0.0, 0.0),
+                    mouse_forwarded: false,
+                    mouse_dragging: false,
                     scroll_adj: None,
                     title: None,
+                    focus_announce: None,
                     last_blink: std::time::Instant::now(),
                 }),
             }
@@ -944,6 +972,14 @@ pub mod imp {
                     let Some(w) = weak.upgrade() else { return };
                     if focused {
                         w.add_css_class("pane-focused");
+                        // Announce pane focus for screen readers
+                        // (Orca/Linda): pending tab-switch message wins,
+                        // else the pane's fg process / OSC title.
+                        let pending = w.imp().inner.borrow_mut().focus_announce.take();
+                        let msg = pending
+                            .or_else(|| w.imp().tab_title_text())
+                            .unwrap_or_else(|| "Terminal pane".to_string());
+                        w.imp().announce_text(&msg);
                         let title = w.imp().inner.borrow().title.clone();
                         if let Some(win) = w.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
                         {
@@ -1000,10 +1036,14 @@ pub mod imp {
 
             // Mouse selection: press anchors, drag extends, release keeps it.
             let clicks = GestureClick::new();
-            clicks.set_button(1);
+            clicks.set_button(0);
+            clicks.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+            // Button filter applied in the handler: selection is
+            // left-only, but forwarded mouse reports cover all buttons.
             {
                 let weak = obj.downgrade();
                 clicks.connect_pressed(move |gesture, n_press, x, y| {
+                    let _ = n_press;
                     let Some(w) = weak.upgrade() else { return };
                     w.grab_focus();
                     let offset = w.imp().point_to_offset(x, y);
@@ -1015,6 +1055,35 @@ pub mod imp {
                         if let Some(url) = w.imp().hyperlink_at_offset(offset) {
                             open_hyperlink(&url);
                             return;
+                        }
+                    }
+                    // Mouse reporting on: the application owns clicks
+                    // (Shift+click/drag still selects, like xterm).
+                    {
+                        let (rep, sgr) = {
+                            let inner = w.imp().inner.borrow();
+                            (inner.term.mouse_reporting(), inner.term.sgr_mouse())
+                        };
+                        let shift = gesture.current_event().is_some_and(|ev| {
+                            ev.modifier_state().contains(gdk::ModifierType::SHIFT_MASK)
+                        });
+                        if rep && !shift {
+                            let button = match gesture.current_button() {
+                                2 => 1,
+                                3 => 2,
+                                _ => 0,
+                            };
+                            let (col, row) = w.imp().point_to_cell(x, y);
+                            let bytes =
+                                crate::app::keys::mouse_report(button, col, row, sgr, false);
+                            w.imp().write_input(&bytes);
+                            let mut inner = w.imp().inner.borrow_mut();
+                            inner.mouse_forwarded = true;
+                            inner.mouse_dragging = button == 0;
+                            return;
+                        }
+                        if gesture.current_button() != 1 {
+                            return; // selection is left-button only
                         }
                     }
                     let mut inner = w.imp().inner.borrow_mut();
@@ -1033,6 +1102,33 @@ pub mod imp {
                     drop(inner);
                     w.queue_draw();
                 });
+                let weak_r = obj.downgrade();
+                clicks.connect_released(move |gesture, _n_press, x, y| {
+                    let Some(w) = weak_r.upgrade() else { return };
+                    let (forwarded, dragging, sgr, rep) = {
+                        let inner = w.imp().inner.borrow();
+                        (
+                            inner.mouse_forwarded,
+                            inner.mouse_dragging,
+                            inner.term.sgr_mouse(),
+                            inner.term.mouse_reporting(),
+                        )
+                    };
+                    let _ = dragging;
+                    if forwarded && rep {
+                        let button = match gesture.current_button() {
+                            2 => 1,
+                            3 => 2,
+                            _ => 0,
+                        };
+                        let (col, row) = w.imp().point_to_cell(x, y);
+                        let bytes = crate::app::keys::mouse_report(button, col, row, sgr, true);
+                        w.imp().write_input(&bytes);
+                    }
+                    let mut inner = w.imp().inner.borrow_mut();
+                    inner.mouse_forwarded = false;
+                    inner.mouse_dragging = false;
+                });
             }
             obj.add_controller(clicks);
 
@@ -1043,6 +1139,9 @@ pub mod imp {
                 drag.connect_drag_begin(move |_, x, y| {
                     let Some(w) = weak.upgrade() else { return };
                     w.grab_focus();
+                    if w.imp().inner.borrow().mouse_forwarded {
+                        return; // press was forwarded to the application
+                    }
                     let offset = w.imp().point_to_offset(x, y);
                     let mut inner = w.imp().inner.borrow_mut();
                     if inner.drag_anchor.is_none() {
@@ -1056,6 +1155,24 @@ pub mod imp {
                 let weak = obj.downgrade();
                 drag.connect_drag_update(move |_, x, y| {
                     let Some(w) = weak.upgrade() else { return };
+                    if w.imp().inner.borrow().mouse_forwarded {
+                        // Forward motion reports while the left button is
+                        // held (mode 1002/1003), else stay silent.
+                        let (dragging, motion, sgr) = {
+                            let inner = w.imp().inner.borrow();
+                            (
+                                inner.mouse_dragging,
+                                inner.term.mouse_motion_reporting(),
+                                inner.term.sgr_mouse(),
+                            )
+                        };
+                        if dragging && motion {
+                            let (col, row) = w.imp().point_to_cell(x, y);
+                            let bytes = crate::app::keys::mouse_report(32, col, row, sgr, false);
+                            w.imp().write_input(&bytes);
+                        }
+                        return;
+                    }
                     let offset = w.imp().point_to_offset(x, y);
                     let mut inner = w.imp().inner.borrow_mut();
                     if let Some(anchor) = inner.drag_anchor {
@@ -1073,6 +1190,10 @@ pub mod imp {
                 let weak = obj.downgrade();
                 drag.connect_drag_end(move |_, _, _| {
                     if let Some(w) = weak.upgrade() {
+                        if w.imp().inner.borrow().mouse_forwarded {
+                            w.imp().inner.borrow_mut().mouse_dragging = false;
+                            return;
+                        }
                         w.imp().inner.borrow_mut().drag_anchor = None;
                         if let Ok(at) = w.clone().dynamic_cast::<gtk4::AccessibleText>() {
                             at.update_selection_bound();

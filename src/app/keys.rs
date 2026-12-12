@@ -264,3 +264,62 @@ mod tests {
         assert_eq!(encode_kitty(Key::Return, shift, 1).unwrap(), b"\x1b[13;2u");
     }
 }
+
+/// Encode a mouse report for applications that enabled mouse reporting
+/// (modes 1000/1002/1003; 1006 = SGR encoding).
+/// `button` is the protocol button code (0 left, 1 middle, 2 right,
+/// 64 wheel-up, 65 wheel-down) — motion adds 32. `col`/`row` are
+/// 1-based cell coordinates, clamped to the encodable range.
+pub fn mouse_report(button: u32, col: i32, row: i32, sgr: bool, release: bool) -> Vec<u8> {
+    let col = col.clamp(1, 223);
+    let row = row.clamp(1, 223);
+    if sgr {
+        let fin = if release && button < 64 { 'm' } else { 'M' };
+        format!("\x1b[<{};{};{}{}", button, col, row, fin).into_bytes()
+    } else {
+        // X10: release is encoded as button 3.
+        let code = if release && button < 64 { 3 } else { button };
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            (code + 32) as u8,
+            (col + 32) as u8,
+            (row + 32) as u8,
+        ]
+    }
+}
+
+#[cfg(test)]
+mod mouse_report_tests {
+    use super::mouse_report;
+
+    #[test]
+    fn sgr_press_release_and_wheel() {
+        assert_eq!(mouse_report(0, 10, 5, true, false), b"\x1b[<0;10;5M");
+        assert_eq!(mouse_report(0, 10, 5, true, true), b"\x1b[<0;10;5m");
+        assert_eq!(mouse_report(64, 10, 5, true, false), b"\x1b[<64;10;5M");
+        // Wheel release stays 'M' (only press semantics for 64/65).
+        assert_eq!(mouse_report(64, 10, 5, true, true), b"\x1b[<64;10;5M");
+        // Motion = button + 32.
+        assert_eq!(mouse_report(32, 1, 1, true, false), b"\x1b[<32;1;1M");
+    }
+
+    #[test]
+    fn x10_encoding_and_release_button3() {
+        assert_eq!(
+            mouse_report(0, 1, 1, false, false),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+        assert_eq!(
+            mouse_report(2, 3, 4, false, true),
+            vec![0x1b, b'[', b'M', 35, 35, 36]
+        );
+    }
+
+    #[test]
+    fn clamps_coordinates() {
+        let v = mouse_report(0, 9999, -5, true, false);
+        assert_eq!(v, b"\x1b[<0;223;1M");
+    }
+}

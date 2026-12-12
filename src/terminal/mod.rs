@@ -304,6 +304,23 @@ pub trait TerminalEngine {
     fn focus_reporting(&self) -> bool {
         false
     }
+    /// Whether the application enabled mouse reporting (1000/1002/1003):
+    /// wheel and button events belong to the application, not scrollback.
+    fn mouse_reporting(&self) -> bool {
+        false
+    }
+    /// Whether SGR (1006) mouse encoding was requested.
+    fn sgr_mouse(&self) -> bool {
+        false
+    }
+    /// Whether mouse motion reporting (1002/1003) was requested.
+    fn mouse_motion_reporting(&self) -> bool {
+        false
+    }
+    /// Whether the alternate screen buffer is currently active.
+    fn on_alternate_screen(&self) -> bool {
+        false
+    }
 }
 
 pub mod pibble_engine;
