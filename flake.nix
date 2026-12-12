@@ -35,7 +35,7 @@
             mainProgram = "pibble";
             description = "Accessibility-first terminal emulator";
             homepage = "https://github.com/UmbralCouncil/pibble";
-            license = [ "MIT" "Apache-2.0" ];
+            license = with pkgs.lib.licenses; [ mit asl20 ];
             platforms = [ "x86_64-linux" "aarch64-linux" ];
           };
         };
