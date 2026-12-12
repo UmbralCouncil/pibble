@@ -1,0 +1,25 @@
+Source: pibble
+Section: utils
+Priority: optional
+Maintainer: Pibble Contributors <taptsecd@proton.me>
+Build-Depends: debhelper-compat (= 13),
+ dh-cargo,
+ cargo,
+ rustc (>= 1.85),
+ pkgconf,
+ libgtk-4-dev,
+ libpango1.0-dev,
+ libcairo2-dev,
+ libgdk-pixbuf-2.0-dev,
+ libgraphene-1.0-dev,
+ libatspi2.0-dev,
+Standards-Version: 4.6.2
+Homepage: https://github.com/UmbralCouncil/pibble
+
+Package: pibble
+Architecture: any
+Depends: ${shlibs:shlibs}, ${misc:Depends}, libgtk-4-1, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libgraphene-1.0-0, libatspi2.0-0t64, libglib2.0-0, hicolor-icon-theme
+Description: Accessibility-first terminal emulator
+ Pibble is a GPU-accelerated, accessibility-first terminal emulator
+ built with Rust and GTK 4, with a Pibble-owned terminal engine,
+ AT-SPI accessible text, tabs/splits, and Lua actions.

@@ -1,0 +1,6 @@
+pibble (0.1.0-1) unstable; urgency=low
+
+  * Initial release: Phases 1-5 (terminal foundation, own engine,
+    modern protocols, tabs/splits/Lua, SSH transport).
+
+ -- Pibble Contributors <taptsecd@proton.me>  Sat, 12 Dec 2026 00:00:00 +0000

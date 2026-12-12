@@ -153,7 +153,7 @@ mod frames {
             self.frame.set(frame + 1);
             let mut cache = self.cache.borrow_mut();
             let mut state = self.state.borrow_mut();
-            let glyph = if frame.is_multiple_of(3) {
+            let glyph = if frame % 3 == 0 {
                 "café 世界 😀 é こんにちは"
             } else {
                 "plain scrolling output"

@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: pibble
+Source: https://github.com/UmbralCouncil/pibble
+
+Files: *
+Copyright: 2026 The Pibble Contributors (UmbralCouncil)
+License: MIT or Apache-2.0
+
+License: MIT or Apache-2.0
+ This package is free software; you can redistribute it and/or modify
+ it under the terms of either the MIT License or the Apache License,
+ Version 2.0, at your option. Full texts are in
+ /usr/share/doc/pibble/LICENSE-MIT and LICENSE-APACHE; third-party
+ attributions are in /usr/share/doc/pibble/NOTICE.

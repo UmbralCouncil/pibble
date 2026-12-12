@@ -31,7 +31,13 @@
             install -Dm644 assets/org.pibble.Pibble.png "$out/share/icons/hicolor/512x512/apps/org.pibble.Pibble.png"
             install -Dm644 assets/org.pibble.Pibble.png "$out/share/pixmaps/org.pibble.Pibble.png"
           '';
-          meta.mainProgram = "pibble";
+          meta = {
+            mainProgram = "pibble";
+            description = "Accessibility-first terminal emulator";
+            homepage = "https://github.com/UmbralCouncil/pibble";
+            license = [ "MIT" "Apache-2.0" ];
+            platforms = [ "x86_64-linux" "aarch64-linux" ];
+          };
         };
 
         # Phase 0 terminal-state spike, retained unchanged for reference.
@@ -41,6 +47,14 @@
           src = ./spikes/terminal;
           cargoLock.lockFile = ./spikes/terminal/Cargo.lock;
         };
+      });
+
+      apps = forAllSystems (pkgs: {
+        default = {
+          type = "app";
+          program = "${self.packages.${pkgs.system}.default}/bin/pibble";
+        };
+        pibble = self.apps.${pkgs.system}.default;
       });
 
       checks = forAllSystems (pkgs: {

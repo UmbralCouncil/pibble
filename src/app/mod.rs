@@ -115,7 +115,11 @@ impl Workspace {
         let label = gtk4::Label::new(Some(&format!("Shell {number}")));
         let close = gtk4::Button::from_icon_name("window-close-symbolic");
         close.set_tooltip_text(Some("Close tab"));
+        close.update_property(&[gtk4::accessible::Property::Label("Close terminal tab")]);
         close.add_css_class("flat");
+        b.update_property(&[gtk4::accessible::Property::Label(&format!(
+            "Terminal tab {number}"
+        ))]);
         b.append(&label);
         b.append(&close);
         let weak = self.self_ref.borrow().clone();

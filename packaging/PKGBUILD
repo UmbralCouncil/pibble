@@ -1,0 +1,36 @@
+# Maintainer: Pibble Contributors
+pkgname=pibble
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Accessibility-first terminal emulator (Rust + GTK 4)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/UmbralCouncil/pibble"
+license=('MIT' 'Apache-2.0')
+depends=('gtk4' 'pango' 'cairo' 'gdk-pixbuf2' 'graphene' 'at-spi2-core' 'glib2' 'hicolor-icon-theme')
+makedepends=('cargo' 'pkgconf')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/UmbralCouncil/pibble/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # makepkg exports CFLAGS/LDFLAGS from makepkg.conf; with them set,
+  # the vendored Lua static library (mlua-sys) fails to link into the
+  # final binary (undefined lua_* symbols) even though the same
+  # sources link cleanly under a plain cargo build. Unset them here.
+  unset CFLAGS CXXFLAGS LDFLAGS CPPFLAGS
+  cargo build --release --locked --offline
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  make install DESTDIR="$pkgdir" PREFIX=/usr
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}

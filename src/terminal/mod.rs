@@ -300,6 +300,10 @@ pub trait TerminalEngine {
     fn keyboard_modes(&self) -> u32 {
         0
     }
+    /// Whether the application requested DEC focus-in/focus-out reports.
+    fn focus_reporting(&self) -> bool {
+        false
+    }
 }
 
 pub mod pibble_engine;

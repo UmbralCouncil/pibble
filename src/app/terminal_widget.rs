@@ -17,8 +17,8 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{
-    gdk, graphene, pango, AccessibleTextContentChange, AccessibleTextRange, EventControllerKey,
-    EventControllerScroll, GestureClick, GestureDrag,
+    gdk, graphene, pango, AccessibleTextContentChange, AccessibleTextRange, EventControllerFocus,
+    EventControllerKey, EventControllerScroll, GestureClick, GestureDrag,
 };
 use std::cell::RefCell;
 use std::time::Duration;
@@ -34,6 +34,7 @@ struct Inner {
     session: Option<Session>,
     scroll_offset: usize,
     selection: Option<(usize, usize)>, // char offsets, start <= end
+    selection_anchor: Option<usize>,
     drag_anchor: Option<usize>,
     cell_w: f64,
     cell_h: f64,
@@ -81,6 +82,7 @@ pub mod imp {
             inner.config = config;
             inner.scroll_offset = 0;
             inner.selection = None;
+            inner.selection_anchor = None;
             inner.exited = false;
             inner.invalidate_text();
         }
@@ -211,6 +213,7 @@ pub mod imp {
                 }
             }
             if exited_now {
+                self.update_accessible_context();
                 obj.announce(
                     "Process exited. Close the window to quit.",
                     gtk4::AccessibleAnnouncementPriority::Medium,
@@ -334,6 +337,68 @@ pub mod imp {
             }
         }
 
+        fn report_focus(&self, focused: bool) {
+            if self.inner.borrow().term.focus_reporting() {
+                self.write_input(if focused { b"\x1b[I" } else { b"\x1b[O" });
+            }
+        }
+
+        fn update_accessible_context(&self) {
+            let inner = self.inner.borrow();
+            let description = if inner.exited {
+                "Terminal process exited. Close the window to quit.".to_string()
+            } else if inner.scroll_offset == 0 {
+                format!(
+                    "Live terminal, {} rows by {} columns. {} lines of scrollback.",
+                    inner.term.rows(),
+                    inner.term.columns(),
+                    inner.term.history_size()
+                )
+            } else {
+                format!(
+                    "Terminal review, {} lines above the live prompt. Press Page Down to return live.",
+                    inner.scroll_offset
+                )
+            };
+            self.obj()
+                .update_property(&[gtk4::accessible::Property::Description(&description)]);
+        }
+
+        fn extend_selection(&self, key: gdk::Key) -> bool {
+            let mut inner = self.inner.borrow_mut();
+            let text = inner.text();
+            let chars: Vec<char> = text.chars().collect();
+            let caret = (inner.term.caret_offset() as usize).min(chars.len());
+            let anchor = inner.selection_anchor.unwrap_or(caret);
+            let target = match key {
+                gdk::Key::Left => caret.saturating_sub(1),
+                gdk::Key::Right => (caret + 1).min(chars.len()),
+                gdk::Key::Home => {
+                    let mut pos = caret;
+                    while pos > 0 && chars[pos - 1] != '\n' {
+                        pos -= 1;
+                    }
+                    pos
+                }
+                gdk::Key::End => {
+                    let mut pos = caret;
+                    while pos < chars.len() && chars[pos] != '\n' {
+                        pos += 1;
+                    }
+                    pos
+                }
+                _ => return false,
+            };
+            inner.selection = Some((anchor.min(target), anchor.max(target)));
+            inner.selection_anchor = Some(anchor);
+            drop(inner);
+            self.obj().queue_draw();
+            if let Ok(at) = self.obj().clone().dynamic_cast::<gtk4::AccessibleText>() {
+                at.update_selection_bound();
+            }
+            true
+        }
+
         /// Scroll so the line containing char `offset` is visible.
         fn scroll_to_offset(&self, inner: &mut Inner, offset: usize) {
             let text = inner.text();
@@ -384,6 +449,7 @@ pub mod imp {
             };
             let Some(start) = found else { return false };
             inner.selection = Some((start, start + needle_chars.len()));
+            inner.selection_anchor = Some(start);
             inner.drag_anchor = None;
             self.scroll_to_offset(&mut inner, start);
             drop(inner);
@@ -410,6 +476,7 @@ pub mod imp {
             let line = accessibility::line_of_offset(&text, target as u32);
             let (ls, le) = accessibility::line_range(&text, line);
             inner.selection = Some((ls as usize, le as usize));
+            inner.selection_anchor = Some(ls as usize);
             inner.drag_anchor = None;
             let exit_code = inner
                 .command_blocks
@@ -450,6 +517,7 @@ pub mod imp {
             }
             drop(inner);
             obj.queue_draw();
+            self.update_accessible_context();
         }
 
         fn ensure_metrics(&self) {
@@ -496,6 +564,7 @@ pub mod imp {
                     // Offsets refer to the pre-reflow projection; drop
                     // the selection rather than mis-slice after reflow.
                     inner.selection = None;
+                    inner.selection_anchor = None;
                     inner.drag_anchor = None;
                 }
                 (cols, rows, changed)
@@ -606,6 +675,16 @@ pub mod imp {
                     self.obj().has_focus()
                 );
             }
+            if modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                && !modifiers
+                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK)
+                && matches!(
+                    key,
+                    gdk::Key::Left | gdk::Key::Right | gdk::Key::Home | gdk::Key::End
+                )
+            {
+                return self.extend_selection(key);
+            }
             let action = translate(key, modifiers);
             // Terminal-level clipboard shortcuts take precedence over
             // kitty encoding (an app requesting disambiguation must not
@@ -686,6 +765,7 @@ pub mod imp {
                     session: None,
                     scroll_offset: 0,
                     selection: None,
+                    selection_anchor: None,
                     drag_anchor: None,
                     cell_w: 0.0,
                     cell_h: 0.0,
@@ -719,7 +799,32 @@ pub mod imp {
                 });
             }
             obj.set_accessible_role(gtk4::AccessibleRole::Terminal);
-            obj.update_property(&[gtk4::accessible::Property::Label("Pibble terminal")]);
+            obj.update_property(&[
+                gtk4::accessible::Property::Label("Pibble terminal"),
+                gtk4::accessible::Property::Description(
+                    "Interactive terminal. Use Page Up and Page Down for scrollback review.",
+                ),
+                gtk4::accessible::Property::KeyShortcuts(
+                    "Ctrl+Shift+C copy, Ctrl+Shift+V paste, Page Up and Page Down review scrollback",
+                ),
+                gtk4::accessible::Property::MultiLine(true),
+                gtk4::accessible::Property::ReadOnly(false),
+            ]);
+
+            let focus = EventControllerFocus::new();
+            let weak = obj.downgrade();
+            focus.connect_enter(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    w.imp().report_focus(true);
+                }
+            });
+            let weak = obj.downgrade();
+            focus.connect_leave(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    w.imp().report_focus(false);
+                }
+            });
+            obj.add_controller(focus);
 
             // Keyboard.
             let keys = EventControllerKey::new();
@@ -763,8 +868,10 @@ pub mod imp {
                         let (s, e, _) =
                             accessibility::contents_at(&text, offset as u32, Granularity::Word);
                         inner.selection = Some((s as usize, e as usize));
+                        inner.selection_anchor = Some(s as usize);
                     } else {
                         inner.selection = Some((offset, offset));
+                        inner.selection_anchor = Some(offset);
                     }
                     drop(inner);
                     w.queue_draw();
@@ -796,6 +903,7 @@ pub mod imp {
                     let mut inner = w.imp().inner.borrow_mut();
                     if let Some(anchor) = inner.drag_anchor {
                         inner.selection = Some((anchor.min(offset), anchor.max(offset)));
+                        inner.selection_anchor = Some(anchor);
                     }
                     drop(inner);
                     w.queue_draw();
@@ -929,6 +1037,29 @@ pub mod imp {
     }
 
     impl AccessibleTextImpl for TerminalWidgetImp {
+        fn default_attributes(&self) -> Vec<(glib::GString, glib::GString)> {
+            let inner = self.inner.borrow();
+            let family = inner
+                .font
+                .family()
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| "Monospace".to_string());
+            vec![
+                (
+                    glib::GString::from("font-family"),
+                    glib::GString::from(family),
+                ),
+                (
+                    glib::GString::from("font-size"),
+                    glib::GString::from(inner.font.size().to_string()),
+                ),
+                (
+                    glib::GString::from("editable"),
+                    glib::GString::from("false"),
+                ),
+            ]
+        }
+
         fn contents(&self, start: u32, end: u32) -> Option<glib::Bytes> {
             let mut inner = self.inner.borrow_mut();
             let slice = inner.with_text(|text| accessibility::slice_chars(text, start, end));

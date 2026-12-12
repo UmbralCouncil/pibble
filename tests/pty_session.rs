@@ -178,7 +178,7 @@ fn rapid_output_no_loss_under_backpressure() {
             Ok(SessionEvent::Data(bytes)) => {
                 all.extend_from_slice(&bytes);
                 seen += 1;
-                if seen.is_multiple_of(16) {
+                if seen % 16 == 0 {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
@@ -275,7 +275,7 @@ fn resize_while_output_arriving() {
             Ok(SessionEvent::Data(bytes)) => {
                 let _ = term.feed(&bytes);
                 batch += 1;
-                if batch.is_multiple_of(7) {
+                if batch % 7 == 0 {
                     let (c, r) = sizes[(batch / 7) % sizes.len()];
                     session.resize(c, r);
                     term.resize(c, r);

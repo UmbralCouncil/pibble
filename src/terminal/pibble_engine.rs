@@ -1421,7 +1421,7 @@ impl Handler for PibbleEngine {
             return;
         }
         self.tabs = (0..self.cols)
-            .map(|i| i > 0 && (i as u16).is_multiple_of(interval))
+            .map(|i| i > 0 && i % interval as usize == 0)
             .collect();
     }
 
@@ -1953,6 +1953,10 @@ impl TerminalEngine for PibbleEngine {
     }
     fn keyboard_modes(&self) -> u32 {
         self.keyboard_modes
+    }
+
+    fn focus_reporting(&self) -> bool {
+        self.private_mode_state(1004) == 1
     }
 }
 

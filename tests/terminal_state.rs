@@ -105,6 +105,16 @@ fn decrqm_mode_report_is_emitted() {
 }
 
 #[test]
+fn dec_focus_reporting_mode_is_tracked() {
+    let mut t = new_pibble_engine(80, 24, 100);
+    assert!(!t.focus_reporting());
+    t.feed(b"\x1b[?1004h");
+    assert!(t.focus_reporting());
+    t.feed(b"\x1b[?1004l");
+    assert!(!t.focus_reporting());
+}
+
+#[test]
 fn window_title_and_bell_events() {
     let mut t = new_pibble_engine(80, 24, 100);
     let events = t.feed(b"\x1b]2;My Title\x07");

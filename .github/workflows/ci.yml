@@ -1,0 +1,39 @@
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  cargo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cargo pkg-config libgtk-4-dev libpango1.0-dev \
+            libcairo2-dev libgdk-pixbuf-2.0-dev libgraphene-1.0-dev libatspi2-dev
+      - name: Test
+        run: cargo test --locked
+      - name: Build (release)
+        run: cargo build --release --locked
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v27
+      - name: Build with Nix
+        run: nix build .#default
+
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Debian package in container
+        run: ./packaging/build-distro.sh debian
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pibble-debian
+          path: dist/debian/*.deb

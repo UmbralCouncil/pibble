@@ -1,0 +1,122 @@
+#!/bin/sh
+# Build Pibble distro packages (Debian .deb, Fedora/RHEL .rpm, Arch
+# .pkg.tar.zst) inside stock distro containers via Docker.
+# NixOS is covered by the flake (`nix build .#default`).
+#
+# Usage: packaging/build-distro.sh <debian|fedora|arch> [...]
+# Artifacts land in dist/<distro>/.
+set -eu
+cd "$(dirname "$0")/.."
+VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+# Container egress proxy (host mm-tun0 drops large transfers; the LAN
+# proxy at 192.168.49.1:8228 serves http/https/socks5h reliably).
+PROXY=${PIBBLE_PROXY:-http://192.168.49.1:8228}
+export http_proxy="$PROXY" https_proxy="$PROXY" HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY"
+OUT="$PWD/dist"
+mkdir -p "$OUT"
+
+# Tarball of the working tree (top dir pibble-<version>/) for rpm/makepkg.
+make_tarball() {
+  tarball="$OUT/pibble-$VERSION.tar.gz"
+  if [ ! -f "$tarball" ]; then
+    stage=$(mktemp -d)
+    mkdir -p "$stage/pibble-$VERSION"
+    tar --exclude=.git --exclude=target --exclude=dist --exclude=result -cf - . | tar -xf - -C "$stage/pibble-$VERSION"
+    tar -czf "$tarball" -C "$stage" "pibble-$VERSION"
+    rm -rf "$stage"
+  fi
+  echo "$tarball"
+}
+
+build_debian() {
+  mkdir -p "$OUT/debian"
+  docker run --rm --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY ${PLATFORM:+--platform "$PLATFORM"} -e VERSION="$VERSION" -v "$PWD:/src" -v "$OUT/debian:/out" debian:trixie sh -c '
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq cargo rustc pkgconf libgtk-4-dev libpango1.0-dev \
+      libcairo2-dev libgdk-pixbuf-2.0-dev libgraphene-1.0-dev libatspi2.0-dev dpkg-dev
+    cd /src
+    cargo build --release --locked
+    rm -rf /tmp/pkg && make install DESTDIR=/tmp/pkg PREFIX=/usr
+    mkdir -p /tmp/pkg/DEBIAN
+    arch=$(dpkg --print-architecture)
+    cat > /tmp/pkg/DEBIAN/control <<EOF
+Package: pibble
+Version: '"$VERSION"'
+Section: utils
+Priority: optional
+Architecture: $arch
+Maintainer: Pibble Contributors <taptsecd@proton.me>
+Depends: libgtk-4-1, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libgraphene-1.0-0, libatspi2.0-0t64, libglib2.0-0, hicolor-icon-theme
+Homepage: https://github.com/UmbralCouncil/pibble
+Description: Accessibility-first terminal emulator
+ Pibble is a GPU-accelerated, accessibility-first terminal emulator
+ built with Rust and GTK 4, with a Pibble-owned terminal engine,
+ AT-SPI accessible text, tabs/splits, and Lua actions.
+EOF
+    dpkg-deb --build --root-owner-group /tmp/pkg "/out/pibble_${VERSION}_${arch}.deb"
+    dpkg-deb --info "/out/pibble_${VERSION}_${arch}.deb" | head -12
+    dpkg-deb -c "/out/pibble_${VERSION}_${arch}.deb" | head -20
+  '
+}
+
+build_fedora() {
+  tarball=$(make_tarball)
+  mkdir -p "$OUT/fedora"
+  docker run --rm --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY ${PLATFORM:+--platform "$PLATFORM"} -e VERSION="$VERSION" -v "$PWD:/src" -v "$tarball:/tmp/pibble.tar.gz:ro" -v "$OUT/fedora:/out" fedora:42 sh -c '
+    set -eu
+    dnf install -y -q cargo rust pkgconf gtk4-devel pango-devel cairo-devel \
+      gdk-pixbuf2-devel graphene-devel at-spi2-core-devel rpm-build make gcc tar gzip
+    mkdir -p /tmp/rpmbuild/SOURCES /tmp/rpmbuild/SPECS
+    cp /tmp/pibble.tar.gz /tmp/rpmbuild/SOURCES/pibble-$VERSION.tar.gz
+    cp /src/packaging/rpm/pibble.spec /tmp/rpmbuild/SPECS/
+    # The spec builds from the tarball; source tree for cargo is inside it.
+    rpmbuild -bb --define "_topdir /tmp/rpmbuild" /tmp/rpmbuild/SPECS/pibble.spec
+    cp /tmp/rpmbuild/RPMS/*/*.rpm /out/
+    ls -la /out/
+  '
+}
+
+build_arch() {
+  tarball=$(make_tarball)
+  mkdir -p "$OUT/arch"
+  image=${ARCH_IMAGE:-archlinux:latest}
+  case "${PLATFORM:-}" in
+    *arm64*|*aarch64*)
+      image=${ARCH_IMAGE:-archlinuxarm:local}
+      if ! docker image inspect "$image" >/dev/null 2>&1; then
+        echo "Importing Arch Linux ARM rootfs as $image (one-time download)..." >&2
+        curl -fL https://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz | docker import - "$image"
+      fi
+      ;;
+  esac
+  docker run --rm --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e http_proxy="${PIBBLE_PROXY:-http://192.168.49.1:8228}" -e https_proxy="${PIBBLE_PROXY:-http://192.168.49.1:8228}" -e HTTP_PROXY="${PIBBLE_PROXY:-http://192.168.49.1:8228}" -e HTTPS_PROXY="${PIBBLE_PROXY:-http://192.168.49.1:8228}" ${PLATFORM:+--platform "$PLATFORM"} -e VERSION="$VERSION" -v "$PWD:/src" -v "$tarball:/tmp/pibble.tar.gz:ro" -v "$OUT/arch:/out" -v pibble-cargo-cache:/home/builder/.cargo "$image" sh -c '
+    set -eu
+    sed -i "1i Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+    pacman -Syu --noconfirm --needed base-devel cargo gtk4 pango cairo \
+      gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme >/dev/null 2>&1 \
+      || pacman -Syu --noconfirm --needed base-devel cargo gtk4 pango cairo \
+      gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme >/dev/null
+    useradd -m builder
+    chown -R builder:builder /home/builder/.cargo 2>/dev/null || true
+    mkdir -p /tmp/pkgbuild && tar -xzf /tmp/pibble.tar.gz -C /tmp/pkgbuild
+    cp /src/packaging/PKGBUILD /tmp/pkgbuild/pibble-'"$VERSION"'/PKGBUILD
+    # Point source at the local tarball instead of the GitHub release URL.
+    cp /tmp/pibble.tar.gz /tmp/pkgbuild/pibble-$VERSION/pibble-$VERSION.tar.gz
+    sed -i "s|source=.*|source=(\"pibble-$VERSION.tar.gz\")|" /tmp/pkgbuild/pibble-'"$VERSION"'/PKGBUILD
+    sed -i "s|sha256sums=.*|sha256sums=('SKIP')|" /tmp/pkgbuild/pibble-'"$VERSION"'/PKGBUILD
+    chown -R builder /tmp/pkgbuild
+    su builder -c "cd /tmp/pkgbuild/pibble-$VERSION && makepkg --clean --noconfirm" >/dev/null
+    cp /tmp/pkgbuild/pibble-$VERSION/*.pkg.tar.* /out/
+    ls -la /out/
+  '
+}
+
+case "${1:-}" in
+  debian) build_debian ;;
+  fedora) build_fedora ;;
+  arch) build_arch ;;
+  all) build_debian; build_fedora; build_arch ;;
+  *) echo "usage: $0 <debian|fedora|arch|all>" >&2; exit 2 ;;
+esac
