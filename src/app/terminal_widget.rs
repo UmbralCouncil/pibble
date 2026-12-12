@@ -749,6 +749,25 @@ pub mod imp {
                 }
                 _ => {}
             }
+            // Shift+Up/Down scroll scrollback a line at a time (for
+            // trackpad users without a wheel; plain arrows still go to
+            // the application as cursor keys).
+            if modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                && !modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && !modifiers.contains(gdk::ModifierType::ALT_MASK)
+            {
+                match key {
+                    gdk::Key::Up => {
+                        self.scroll_lines(1);
+                        return true;
+                    }
+                    gdk::Key::Down => {
+                        self.scroll_lines(-1);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             // Kitty keyboard protocol: when the application requested
             // disambiguation (flag 1) or report-all-keys (flag 8), encode
             // ambiguous keys as CSI u instead of legacy bytes.
