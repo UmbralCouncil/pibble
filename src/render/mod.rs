@@ -7,6 +7,8 @@
 //! snapshot construction ~0.65 ms for 40 simple rows, ~4 ms for
 //! Unicode-heavy rows, so caching will matter before it is premature here).
 
+pub mod atlas;
+
 use crate::terminal::{CellSnap, Rgb, Snapshot, DEFAULT_BG};
 use gtk4::prelude::*;
 use gtk4::{gdk, graphene, pango};

@@ -1,12 +1,12 @@
 # Maintainer: Pibble Contributors
 pkgname=pibble
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Accessibility-first terminal emulator (Rust + GTK 4)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/UmbralCouncil/pibble"
 license=('MIT' 'Apache-2.0')
-depends=('gtk4' 'pango' 'cairo' 'gdk-pixbuf2' 'graphene' 'at-spi2-core' 'glib2' 'hicolor-icon-theme')
+depends=('gtk4' 'pango' 'cairo' 'gdk-pixbuf2' 'graphene' 'at-spi2-core' 'glib2' 'hicolor-icon-theme' 'tmux')
 makedepends=('cargo' 'pkgconf')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/UmbralCouncil/pibble/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')

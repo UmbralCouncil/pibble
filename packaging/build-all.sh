@@ -40,7 +40,25 @@ build_arch() {
   esac
 }
 
+# Remove this target's previous artifacts first. Without this, a failed
+# rebuild leaves last run's packages in place (same versioned filenames),
+# and downstream consumers globbing dist/ cannot tell fresh from stale.
+clean_target_artifacts() {
+  case "$1" in
+    nix-x86_64)   rm -f "$OUT/nix-x86_64" ;;
+    nix-aarch64)  rm -f "$OUT/nix-aarch64" ;;
+    debian-amd64) rm -f "$OUT"/debian/pibble_*_amd64.deb ;;
+    debian-arm64) rm -f "$OUT"/debian/pibble_*_arm64.deb ;;
+    fedora-amd64) rm -f "$OUT"/fedora/*.x86_64.rpm ;;
+    fedora-arm64) rm -f "$OUT"/fedora/*.aarch64.rpm ;;
+    arch-amd64)   rm -f "$OUT"/arch/*-x86_64.pkg.tar.zst ;;
+    arch-arm64)   rm -f "$OUT"/arch/*-aarch64.pkg.tar.zst ;;
+    *)            : ;;
+  esac
+}
+
 run_target() {
+  clean_target_artifacts "$1"
   echo "=== building $1 ==="
   case "$1" in
     nix-x86_64)    build_nix x86_64 ;;
@@ -53,6 +71,14 @@ run_target() {
     arch-arm64)    build_arch arm64 ;;
     *) echo "unknown target: $1" >&2; exit 2 ;;
   esac
+  # Preserve the build's real exit status: without this the trailing echo
+  # masks failures (including Ctrl-C interruptions) as success, and
+  # callers go on to package whatever stale artifact was already in dist/.
+  _status=$?
+  if [ "$_status" -ne 0 ]; then
+    echo "=== FAILED $1 (exit $_status) ===" >&2
+    return "$_status"
+  fi
   echo "=== done $1 ==="
 }
 
@@ -67,6 +93,11 @@ for t in "$@"; do
     failed=1
   fi
 done
-echo "All requested artifacts are in $OUT (failures: $failed)"
+if [ "$failed" -eq 0 ]; then
+  echo "All requested artifacts are in $OUT"
+else
+  echo "Some requested artifacts failed to build (see FAILED lines above)" >&2
+fi
+echo "Current dist/ contents (may include artifacts from previous runs):"
 find "$OUT" -maxdepth 2 -name "*.deb" -o -maxdepth 2 -name "*.rpm" -o -maxdepth 2 -name "*.pkg.tar.*" 2>/dev/null | sort
 exit $failed

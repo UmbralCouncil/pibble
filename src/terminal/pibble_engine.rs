@@ -1822,6 +1822,8 @@ impl TerminalEngine for PibbleEngine {
         let lengths = self.line_lengths();
         let mut line_offset: usize = lengths[..top].iter().map(|l| l + 1).sum();
         let mut lines = Vec::with_capacity(rows);
+        let mut row_ids = Vec::with_capacity(rows);
+        let mut row_gens = Vec::with_capacity(rows);
         for r in 0..rows {
             let abs = top + r;
             let limit = lengths[abs];
@@ -1860,6 +1862,28 @@ impl TerminalEngine for PibbleEngine {
                 chars += cell_chars;
             }
             line_offset += limit + 1;
+            // Deterministic FNV-1a over the resolved cells — exactly the
+            // data the renderer paints, so a generation change means the
+            // painted row would change, and vice versa.
+            let mut gen: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut mix = |bytes: &[u8]| {
+                for &b in bytes {
+                    gen ^= b as u64;
+                    gen = gen.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            };
+            mix(&[self.buf().lines[abs].wrapped as u8]);
+            for cell in &row_cells {
+                mix(cell.text.as_bytes());
+                mix(&[cell.fg.0, cell.fg.1, cell.fg.2]);
+                mix(&[cell.bg.0, cell.bg.1, cell.bg.2]);
+                mix(&[cell.bold as u8, cell.italic as u8, cell.underline as u8]);
+                if let Some(uri) = &cell.hyperlink {
+                    mix(uri.as_bytes());
+                }
+            }
+            row_ids.push(abs);
+            row_gens.push(gen);
             lines.push(row_cells);
         }
         let cursor = if scroll == 0 {
@@ -1872,6 +1896,8 @@ impl TerminalEngine for PibbleEngine {
         };
         Snapshot {
             lines,
+            row_ids,
+            row_gens,
             cursor,
             cols,
             rows,
@@ -1953,6 +1979,9 @@ impl TerminalEngine for PibbleEngine {
     }
     fn keyboard_modes(&self) -> u32 {
         self.keyboard_modes
+    }
+    fn application_cursor_keys(&self) -> bool {
+        self.app_cursor
     }
 
     fn mouse_reporting(&self) -> bool {

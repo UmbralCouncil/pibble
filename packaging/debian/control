@@ -18,7 +18,7 @@ Homepage: https://github.com/UmbralCouncil/pibble
 
 Package: pibble
 Architecture: any
-Depends: ${shlibs:shlibs}, ${misc:Depends}, libgtk-4-1, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libgraphene-1.0-0, libatspi2.0-0t64, libglib2.0-0, hicolor-icon-theme
+Depends: ${shlibs:shlibs}, ${misc:Depends}, libgtk-4-1, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libgraphene-1.0-0, libatspi2.0-0t64, libglib2.0-0, hicolor-icon-theme, tmux
 Description: Accessibility-first terminal emulator
  Pibble is a GPU-accelerated, accessibility-first terminal emulator
  built with Rust and GTK 4, with a Pibble-owned terminal engine,

@@ -46,7 +46,7 @@ Section: utils
 Priority: optional
 Architecture: $arch
 Maintainer: Pibble Contributors <taptsecd@proton.me>
-Depends: libgtk-4-1, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libgraphene-1.0-0, libatspi2.0-0t64, libglib2.0-0, hicolor-icon-theme
+Depends: libgtk-4-1, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libgraphene-1.0-0, libatspi2.0-0t64, libglib2.0-0, hicolor-icon-theme, tmux
 Homepage: https://github.com/UmbralCouncil/pibble
 Description: Accessibility-first terminal emulator
  Pibble is a GPU-accelerated, accessibility-first terminal emulator
@@ -69,6 +69,10 @@ build_fedora() {
     mkdir -p /tmp/rpmbuild/SOURCES /tmp/rpmbuild/SPECS
     cp /tmp/pibble.tar.gz /tmp/rpmbuild/SOURCES/pibble-$VERSION.tar.gz
     cp /src/packaging/rpm/pibble.spec /tmp/rpmbuild/SPECS/
+    # Cargo.toml is the single version source of truth: normalize the
+    # spec to $VERSION so a stale cargo_version cannot mismatch the tarball.
+    sed -i "s/^%global cargo_version .*/%global cargo_version $VERSION/" /tmp/rpmbuild/SPECS/pibble.spec
+    sed -i "s/^Version:.*/Version:        $VERSION/" /tmp/rpmbuild/SPECS/pibble.spec
     # The spec builds from the tarball; source tree for cargo is inside it.
     rpmbuild -bb --define "_topdir /tmp/rpmbuild" /tmp/rpmbuild/SPECS/pibble.spec
     cp /tmp/rpmbuild/RPMS/*/*.rpm /out/
@@ -104,9 +108,9 @@ build_arch() {
     set -eu
     sed -i "1i Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
     pacman -Syu --noconfirm --needed base-devel cargo gtk4 pango cairo \
-      gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme >/dev/null 2>&1 \
+      gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme tmux >/dev/null 2>&1 \
       || pacman -Syu --noconfirm --needed base-devel cargo gtk4 pango cairo \
-      gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme >/dev/null
+      gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme tmux >/dev/null
     useradd -m builder
     chown -R builder:builder /home/builder/.cargo 2>/dev/null || true
     mkdir -p /tmp/pkgbuild && tar -xzf /tmp/pibble.tar.gz -C /tmp/pkgbuild
@@ -115,8 +119,9 @@ build_arch() {
     cp /tmp/pibble.tar.gz /tmp/pkgbuild/pibble-$VERSION/pibble-$VERSION.tar.gz
     sed -i "s|source=.*|source=(\"pibble-$VERSION.tar.gz\")|" /tmp/pkgbuild/pibble-$VERSION/PKGBUILD
     sed -i "s|sha256sums=.*|sha256sums=(\"SKIP\")|" /tmp/pkgbuild/pibble-$VERSION/PKGBUILD
+    sed -i "s/^pkgver=.*/pkgver=$VERSION/" /tmp/pkgbuild/pibble-$VERSION/PKGBUILD
     chown -R builder /tmp/pkgbuild
-    su builder -c "cd /tmp/pkgbuild/pibble-$VERSION && makepkg --clean --noconfirm" >/dev/null
+    su builder -c "cd /tmp/pkgbuild/pibble-$VERSION && makepkg --clean --noconfirm"
     cp /tmp/pkgbuild/pibble-$VERSION/*.pkg.tar.* /out/
     ls -la /out/
   '

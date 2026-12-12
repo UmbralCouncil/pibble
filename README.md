@@ -74,6 +74,20 @@ full release flow.
 
 ## Usage
 
+Run a command in the first pane with `pibble zsh` or `pibble htop`.
+Arguments are passed directly to the command, so `pibble zsh -l` starts a
+login shell. New tabs and splits still use the configured shell.
+
+For a terminal that survives closing Pibble, run `pibble --session work`.
+This creates or reattaches the named tmux session. Use tmux's `Ctrl+B`, then
+`D` to detach; launch the same command to reattach. tmux must be available
+when running an unpackaged development binary. Pibble's Nix and distro
+packages include it.
+
+Pibble paints text and backgrounds as GTK/GSK render nodes. GTK selects its
+available GPU renderer (OpenGL or Vulkan) and falls back when needed;
+`GSK_RENDERER` can override that selection for diagnostics.
+
 - Type normally; Ctrl+C sends SIGINT to the foreground process.
 - **Copy/paste:** Ctrl+Shift+C / Ctrl+Shift+V (Shift+Insert also pastes).
 - **Scrollback:** mouse wheel, Shift+PageUp/PageDown (page),

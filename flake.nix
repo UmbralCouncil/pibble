@@ -21,15 +21,18 @@
         # Phase 1 application (default).
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "pibble";
-          version = "0.1.0";
+          version = "0.1.1";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
+          nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 makeWrapper ];
           buildInputs = gtkInputs pkgs;
           postInstall = ''
             install -Dm644 assets/org.pibble.Pibble.desktop "$out/share/applications/org.pibble.Pibble.desktop"
             install -Dm644 assets/org.pibble.Pibble.png "$out/share/icons/hicolor/512x512/apps/org.pibble.Pibble.png"
             install -Dm644 assets/org.pibble.Pibble.png "$out/share/pixmaps/org.pibble.Pibble.png"
+          '';
+          postFixup = ''
+            wrapProgram "$out/bin/pibble" --prefix PATH : ${pkgs.tmux}/bin
           '';
           meta = {
             mainProgram = "pibble";
@@ -73,6 +76,7 @@
             rustc
             rustfmt
             clippy
+            tmux
             pkg-config
             gtk4
             glib

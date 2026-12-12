@@ -1,7 +1,7 @@
-%global cargo_version 0.1.0
+%global cargo_version 0.1.1
 
 Name:           pibble
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Accessibility-first terminal emulator
 
@@ -21,6 +21,7 @@ BuildRequires:  at-spi2-core-devel
 BuildRequires:  make
 Requires:       gtk4
 Requires:       hicolor-icon-theme
+Requires:       tmux
 
 %description
 Pibble is a GPU-accelerated, accessibility-first terminal emulator
@@ -51,6 +52,9 @@ rm -f %{buildroot}%{_docdir}/%{name}/LICENSE-MIT %{buildroot}%{_docdir}/%{name}/
 %{_datadir}/pixmaps/org.pibble.Pibble.png
 
 %changelog
+* Sat Dec 12 2026 Pibble Contributors <taptsecd@proton.me> - 1.0.0-1
+- Add command launch, persistent tmux sessions, and accessible pane focus.
+
 * Sat Dec 12 2026 Pibble Contributors <taptsecd@proton.me> - 0.1.0-1
 - Initial release: Phases 1-5 (terminal foundation, own engine, modern
   protocols, tabs/splits/Lua, SSH transport).

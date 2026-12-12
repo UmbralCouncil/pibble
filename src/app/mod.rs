@@ -3,7 +3,7 @@
 //! Workspace layout (Phase 4 v1): a `GtkNotebook` of tabs; each tab is a
 //! single terminal or one `GtkPaned` split (side-by-side or stacked,
 //! one level). Layout (tab count + split orientations) persists to
-//! `workspace.toml` — layout only, never process state.
+//! `workspace.toml`; named tmux workspaces also save pane session names.
 
 pub mod command_blocks;
 pub mod keys;
@@ -15,6 +15,8 @@ use gtk4::glib;
 use gtk4::glib::subclass::prelude::*;
 use gtk4::prelude::*;
 use std::cell::RefCell;
+use std::cell::Cell;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use terminal_widget::TerminalWidget;
@@ -23,12 +25,143 @@ const APP_ID: &str = "org.pibble.Pibble";
 
 pub fn run() -> ExitCode {
     let config = Config::load();
-    let app = gtk4::Application::new(Some(APP_ID), gtk4::gio::ApplicationFlags::empty());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("Usage: pibble [--session NAME] [--] [COMMAND [ARGS...]]");
+        println!("  --session NAME   attach panes to named tmux sessions (persistent)");
+        println!("  --version        print version and exit");
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("pibble {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let session_name = (args.first().map(String::as_str) == Some("--session"))
+        .then(|| args.get(1).cloned()).flatten();
+    let command = match launch_command(args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Command/session invocations own a separate process and window.
+    // A bare launch stays single-instance so two windows never race to
+    // save the same unnamed workspace file.
+    let flags = if session_name.is_some() || !command.is_empty() {
+        gtk4::gio::ApplicationFlags::NON_UNIQUE
+    } else {
+        gtk4::gio::ApplicationFlags::empty()
+    };
+    let app = gtk4::Application::new(Some(APP_ID), flags);
     let exit_config = config.clone();
     app.connect_activate(move |app| {
-        build_window(app, &exit_config);
+        build_window(app, &exit_config, &command, session_name.as_deref());
     });
     app.run_with_args::<&str>(&[]).into()
+}
+
+fn launch_command(mut args: Vec<String>) -> Result<Vec<String>, String> {
+    if args.first().is_some_and(|arg| arg == "--session") {
+        if args.len() != 2 || !valid_session_name(&args[1]) {
+            return Err("usage: pibble --session NAME (letters, digits, _ and - only)".into());
+        }
+        return Ok(vec![
+            "tmux".into(),
+            "new-session".into(),
+            "-A".into(),
+            "-s".into(),
+            args.remove(1),
+        ]);
+    }
+    if args.first().is_some_and(|arg| arg == "--") {
+        args.remove(0);
+    } else if args.first().is_some_and(|arg| arg.starts_with('-')) {
+        return Err(format!(
+            "unknown option: {}\nusage: pibble [--session NAME] [--] [COMMAND [ARGS...]]",
+            args[0]
+        ));
+    }
+    Ok(args)
+}
+
+fn valid_session_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_shell_command(name: &str) -> bool {
+    matches!(name.rsplit('/').next().unwrap_or(name),
+        "bash" | "zsh" | "fish" | "sh" | "dash" | "-bash" | "-zsh" | "-fish")
+}
+
+fn tmux_command(name: &str) -> Vec<String> {
+    vec!["tmux".into(), "new-session".into(), "-A".into(), "-s".into(), name.into()]
+}
+
+/// `tmux display-message` for a session's foreground command, bounded so a
+/// wedged tmux server can never stall the UI thread on a close check.
+fn tmux_display_message(name: &str) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("tmux")
+        .args(["display-message", "-p", "-t", name, "#{pane_current_command}"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => {
+                let mut stdout = Vec::new();
+                let _ = child.stdout.take()?.read_to_end(&mut stdout);
+                return Some(std::process::Output { status, stdout, stderr: Vec::new() });
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn new_pane_name(base: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    format!("{}-{}-{now:x}-{n}", &base[..base.len().min(20)], std::process::id())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::launch_command;
+
+    #[test]
+    fn accepts_command_and_named_persistent_session() {
+        assert_eq!(launch_command(vec!["zsh".into()]).unwrap(), ["zsh"]);
+        assert_eq!(
+            launch_command(vec!["--session".into(), "work".into()]).unwrap(),
+            ["tmux", "new-session", "-A", "-s", "work"]
+        );
+        assert!(launch_command(vec!["--session".into()]).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_options_but_allows_dashdash_command() {
+        assert!(launch_command(vec!["--bogus".into()]).is_err());
+        assert!(launch_command(vec!["-x".into()]).is_err());
+        assert_eq!(
+            launch_command(vec!["--".into(), "-weird".into()]).unwrap(),
+            ["-weird"]
+        );
+    }
 }
 
 /// One terminal pane: terminal widget plus its scrollbar/adjustment.
@@ -36,6 +169,7 @@ pub fn run() -> ExitCode {
 #[allow(dead_code)] // kept alive for widget lifetime; GTK reads them
 struct Leaf {
     term: TerminalWidget,
+    session_name: Option<String>,
     scrollbar: gtk4::Scrollbar,
     adjustment: gtk4::Adjustment,
 }
@@ -166,10 +300,14 @@ fn serialize_pane(w: &gtk4::Widget) -> String {
     }
 }
 
-/// Unparent a widget from whatever container currently holds it
-/// (padded box or paned), so it can be re-wrapped/reinserted cleanly.
+/// Detach a pane child through GtkPaned so its child pointers stay in sync.
 fn detach_widget(w: &gtk4::Widget) {
-    w.unparent();
+    if let Some(parent) = w.parent() {
+        if let Ok(paned) = parent.downcast::<gtk4::Paned>() {
+            let is_start = paned.start_child().as_ref() == Some(w);
+            set_paned_child(&paned, is_start, None);
+        }
+    }
 }
 
 /// Wrap a terminal in a padded card box (visual breathing room; the
@@ -210,6 +348,12 @@ enum PaletteAction {
 
 struct Workspace {
     config: Config,
+    initial_command: RefCell<Option<Vec<String>>>,
+    session_name: Option<String>,
+    restoring: Cell<bool>,
+    close_confirmed: Cell<bool>,
+    confirm_pending: Cell<bool>,
+    detached: RefCell<Vec<String>>,
     window: gtk4::ApplicationWindow,
     notebook: gtk4::Notebook,
     tabs: RefCell<Vec<TabPage>>,
@@ -224,6 +368,66 @@ struct Workspace {
 }
 
 impl Workspace {
+    fn task_for_leaf(leaf: &Leaf) -> Option<String> {
+        if let Some(name) = &leaf.session_name {
+            let output = tmux_display_message(name)?;
+            if !output.status.success() { return None; }
+            let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if command.is_empty() || is_shell_command(&command) { None } else { Some(command) }
+        } else {
+            leaf.term.active_task_name()
+        }
+    }
+
+    fn confirm_tasks(&self, tasks: Vec<String>, action: impl FnOnce() + 'static) {
+        if tasks.is_empty() { action(); return; }
+        // One confirmation at a time: repeated close requests while a
+        // dialog is up must not stack further dialogs (or actions).
+        if self.confirm_pending.get() { return; }
+        self.confirm_pending.set(true);
+        let names = tasks.into_iter().take(3).collect::<Vec<_>>().join(", ");
+        let dialog = gtk4::AlertDialog::builder()
+            .message("Close running terminal task?")
+            .detail(format!("The following task may stop: {names}"))
+            .buttons(["Cancel", "Close"])
+            .cancel_button(0)
+            .default_button(0)
+            .modal(true)
+            .build();
+        let window = self.window.clone();
+        let pending = self.self_ref.borrow().clone();
+        glib::spawn_future_local(async move {
+            let response = dialog.choose_future(Some(&window)).await;
+            if let Some(ws) = pending.as_ref().and_then(std::rc::Weak::upgrade) {
+                ws.confirm_pending.set(false);
+            }
+            if response == Ok(1) {
+                action();
+            }
+        });
+    }
+
+    fn announce_focused(&self, message: &str) {
+        if let Some(term) = self.focused_terminal() {
+            term.imp().set_focus_announce(message.to_string());
+        }
+    }
+
+    fn tasks_in_tab(&self, idx: usize) -> Vec<String> {
+        self.tabs.borrow().get(idx).map(|tab| tab.leaves.iter()
+            .filter_map(Self::task_for_leaf).collect()).unwrap_or_default()
+    }
+
+    fn start_new_leaf(&self, leaf: &mut Leaf) {
+        if let Some(base) = &self.session_name {
+            let name = new_pane_name(base);
+            leaf.term.start_with_command(Some(&tmux_command(&name)));
+            leaf.session_name = Some(name);
+        } else {
+            leaf.term.start();
+        }
+    }
+
     fn make_terminal(&self) -> TerminalWidget {
         let term: TerminalWidget = glib::Object::new();
         term.configure(self.config.clone());
@@ -252,6 +456,7 @@ impl Workspace {
         (
             Leaf {
                 term,
+                session_name: None,
                 scrollbar,
                 adjustment,
             },
@@ -283,16 +488,73 @@ impl Workspace {
     fn close_tab_by_number(&self, number: usize) {
         let idx = self.tabs.borrow().iter().position(|t| t.number == number);
         let Some(idx) = idx else { return };
+        let tasks = self.tasks_in_tab(idx);
+        let weak = self.self_ref.borrow().clone();
+        self.confirm_tasks(tasks, move || {
+            if let Some(ws) = weak.as_ref().and_then(std::rc::Weak::upgrade) {
+                ws.close_tab_by_number_force(number, true);
+            }
+        });
+    }
+
+    fn close_tab_by_number_force(&self, number: usize, kill_session: bool) {
+        let idx = self.tabs.borrow().iter().position(|t| t.number == number);
+        let Some(idx) = idx else { return };
         if self.tabs.borrow().len() <= 1 {
+            self.close_confirmed.set(true);
             self.window.close();
             return;
         }
         self.notebook.remove_page(Some(idx as u32));
         let tab = self.tabs.borrow_mut().remove(idx);
         for leaf in &tab.leaves {
-            leaf.term.terminate();
+            self.close_leaf(leaf, kill_session);
+        }
+        self.sync_pane_labels();
+        self.save_workspace();
+    }
+
+    fn close_leaf(&self, leaf: &Leaf, kill_session: bool) {
+        leaf.term.terminate();
+        if kill_session {
+            if let Some(name) = &leaf.session_name {
+                let _ = std::process::Command::new("tmux").args(["kill-session", "-t", name]).status();
+            }
+        }
+    }
+
+    fn detach_pane(&self) {
+        let idx = self.current_index();
+        let Some(focused) = self.focused_terminal() else { return; };
+        let (name, number, single_leaf) = {
+            let tabs = self.tabs.borrow();
+            let Some(tab) = tabs.get(idx) else { return; };
+            let Some(name) = tab.leaves.iter().find(|leaf| leaf.term == focused)
+                .and_then(|leaf| leaf.session_name.clone()) else {
+                drop(tabs);
+                self.announce_focused(
+                    "Detach is only available in a named session. Relaunch with pibble --session NAME.",
+                );
+                return;
+            };
+            (name, tab.number, tab.leaves.len() == 1)
+        };
+        self.detached.borrow_mut().push(name);
+        if single_leaf {
+            if self.tabs.borrow().len() == 1 { self.new_tab(None); }
+            self.close_tab_by_number_force(number, false);
+        } else {
+            self.close_pane_force(false);
         }
         self.save_workspace();
+    }
+
+    fn reattach_pane(&self) {
+        let Some(name) = self.detached.borrow_mut().pop() else {
+            self.announce_focused("No detached panes to reattach.");
+            return;
+        };
+        self.new_tab_expr_with_sessions("L", &[name]);
     }
 
     fn new_tab(&self, split: Option<gtk4::Orientation>) {
@@ -306,16 +568,35 @@ impl Workspace {
     }
 
     fn new_tab_expr(&self, expr: &str) {
+        self.new_tab_expr_with_sessions(expr, &[]);
+    }
+
+    fn new_tab_expr_with_sessions(&self, expr: &str, restored: &[String]) {
         let number = {
             let mut c = self.tab_counter.borrow_mut();
             *c += 1;
             *c
         };
-        let (root, leaves) = self.build_pane_expr(expr);
+        let (root, mut leaves) = self.build_pane_expr(expr);
         let (label_box, label) = self.tab_label_widget(number);
         let page = self.notebook.append_page(&root, Some(&label_box));
-        for leaf in &leaves {
-            leaf.term.start();
+        for (index, leaf) in leaves.iter_mut().enumerate() {
+            if let Some(base) = &self.session_name {
+                let name = restored.get(index).filter(|n| valid_session_name(n))
+                    .cloned().unwrap_or_else(|| {
+                        if index == 0 && self.initial_command.borrow().is_some() {
+                            base.clone()
+                        } else {
+                            new_pane_name(base)
+                        }
+                    });
+                self.initial_command.borrow_mut().take();
+                leaf.term.start_with_command(Some(&tmux_command(&name)));
+                leaf.session_name = Some(name);
+            } else if index == 0 && !self.restoring.get() {
+                let command = self.initial_command.borrow_mut().take();
+                leaf.term.start_with_command(command.as_deref());
+            } else { leaf.term.start(); }
         }
         self.tabs.borrow_mut().push(TabPage {
             number,
@@ -324,11 +605,12 @@ impl Workspace {
             label,
             label_box,
         });
+        self.sync_pane_labels();
         self.notebook.set_current_page(Some(page));
         if let Some(first) = self.tabs.borrow().last().and_then(|t| t.leaves.first()) {
             focus_deferred(&first.term);
         }
-        self.save_workspace();
+        if !self.restoring.get() { self.save_workspace(); }
     }
 
     /// Build a pane tree from a serialized expression:
@@ -410,7 +692,19 @@ impl Workspace {
             Some(paned)
                 if paned.orientation() == orientation && sibling_is_leaf(&paned, &box_widget) =>
             {
-                self.collapse_paned(idx, &paned, &box_widget);
+                let tasks = other_child(&paned, &box_widget)
+                    .map(|sibling| collect_terminals(&sibling).iter().filter_map(|term| {
+                        self.tabs.borrow().get(idx)?.leaves.iter().find(|l| l.term == *term)
+                            .and_then(Self::task_for_leaf)
+                    }).collect()).unwrap_or_default();
+                let weak = self.self_ref.borrow().clone();
+                let paned = paned.clone();
+                let box_widget = box_widget.clone();
+                self.confirm_tasks(tasks, move || {
+                    if let Some(ws) = weak.as_ref().and_then(std::rc::Weak::upgrade) {
+                        ws.collapse_paned(idx, &paned, &box_widget);
+                    }
+                });
             }
             Some(paned) => {
                 // Nest a new split inside the focused leaf.
@@ -419,7 +713,8 @@ impl Workspace {
                 {
                     return;
                 }
-                let (new_leaf, new_box) = self.make_leaf();
+                let (mut new_leaf, new_box) = self.make_leaf();
+                self.start_new_leaf(&mut new_leaf);
                 let new_paned = gtk4::Paned::new(orientation);
                 new_paned.set_hexpand(true);
                 new_paned.set_vexpand(true);
@@ -438,7 +733,6 @@ impl Workspace {
                     // the existing parent paned, which may itself be root.
                     tab.leaves.push(new_leaf.clone_leaf());
                 }
-                new_leaf.term.start();
                 focus_deferred(&focused);
             }
             None => {
@@ -449,7 +743,8 @@ impl Workspace {
                 let tab_number = self.tabs.borrow()[idx].number;
                 self.notebook.remove_page(Some(idx as u32));
                 detach_widget(&box_widget);
-                let (new_leaf, new_box) = self.make_leaf();
+                let (mut new_leaf, new_box) = self.make_leaf();
+                self.start_new_leaf(&mut new_leaf);
                 let paned = gtk4::Paned::new(orientation);
                 paned.set_hexpand(true);
                 paned.set_vexpand(true);
@@ -469,22 +764,22 @@ impl Workspace {
                     tab.label_box = label_box;
                     tab.leaves.push(new_leaf.clone_leaf());
                 }
-                new_leaf.term.start();
                 focus_deferred(&focused);
             }
         }
+        self.sync_pane_labels();
         self.save_workspace();
     }
 
     /// Collapse `paned` keeping `keep_box`; terminate the sibling subtree.
     fn collapse_paned(&self, idx: usize, paned: &gtk4::Paned, keep_box: &gtk4::Widget) {
         let sibling = other_child(paned, keep_box);
-        set_paned_child(paned, paned.start_child().as_ref() == Some(keep_box), None);
         let grandparent = paned.parent();
         let mut doomed: Vec<TerminalWidget> = Vec::new();
         if let Some(sib) = &sibling {
             doomed = collect_terminals(sib);
         }
+        detach_widget(keep_box);
         match grandparent
             .clone()
             .and_then(|w| w.downcast::<gtk4::Paned>().ok())
@@ -513,7 +808,10 @@ impl Workspace {
             }
         }
         for t in &doomed {
-            t.terminate();
+            if let Some(leaf) = self.tabs.borrow().get(idx).and_then(|tab| tab.leaves.iter()
+                .find(|leaf| leaf.term == *t).cloned()) {
+                self.close_leaf(&leaf, true);
+            }
         }
         if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
             tab.leaves.retain(|l| !doomed.iter().any(|t| t == &l.term));
@@ -522,12 +820,27 @@ impl Workspace {
         if let Some(first) = collect_terminals(keep_box).into_iter().next() {
             focus_deferred(&first);
         }
+        self.sync_pane_labels();
         self.save_workspace();
     }
 
     /// Close the focused pane (promoting its sibling subtree), or the
     /// whole tab if it is the only pane.
     fn close_pane(&self) {
+        let Some(focused) = self.focused_terminal() else { return; };
+        let idx = self.current_index();
+        let tasks = self.tabs.borrow().get(idx).into_iter().flat_map(|tab| tab.leaves.iter())
+            .find(|leaf| leaf.term == focused).and_then(Self::task_for_leaf)
+            .into_iter().collect();
+        let weak = self.self_ref.borrow().clone();
+        self.confirm_tasks(tasks, move || {
+            if let Some(ws) = weak.as_ref().and_then(std::rc::Weak::upgrade) {
+                ws.close_pane_force(true);
+            }
+        });
+    }
+
+    fn close_pane_force(&self, kill_session: bool) {
         let idx = self.current_index();
         let Some(focused) = self.focused_terminal() else {
             return;
@@ -539,14 +852,21 @@ impl Workspace {
             .parent()
             .and_then(|w| w.downcast::<gtk4::Paned>().ok());
         let Some(paned) = paned else {
-            self.close_current_tab();
+            if let Some(number) = self.tabs.borrow().get(idx).map(|t| t.number) {
+                self.close_tab_by_number_force(number, kill_session);
+            }
             return;
         };
         let Some(sibling) = other_child(&paned, &box_widget) else {
-            self.close_current_tab();
+            if let Some(number) = self.tabs.borrow().get(idx).map(|t| t.number) {
+                self.close_tab_by_number_force(number, kill_session);
+            }
             return;
         };
-        focused.terminate();
+        if let Some(leaf) = self.tabs.borrow().get(idx).and_then(|tab| tab.leaves.iter()
+            .find(|leaf| leaf.term == focused).cloned()) {
+            self.close_leaf(&leaf, kill_session);
+        }
         if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
             tab.leaves.retain(|l| l.term != focused);
         }
@@ -583,7 +903,25 @@ impl Workspace {
         if let Some(first) = collect_terminals(&sibling).into_iter().next() {
             focus_deferred(&first);
         }
+        self.sync_pane_labels();
         self.save_workspace();
+    }
+
+    /// Give every terminal a stable, distinct AT-SPI name that matches its
+    /// current tab and pane position. GTK emits focus events for the widget.
+    fn sync_pane_labels(&self) {
+        let tabs = self.tabs.borrow();
+        for (tab_index, tab) in tabs.iter().enumerate() {
+            for (pane_index, leaf) in tab.leaves.iter().enumerate() {
+                leaf.term.imp().set_accessible_label(&format!(
+                    "Terminal pane {} of {}, tab {} of {}",
+                    pane_index + 1,
+                    tab.leaves.len(),
+                    tab_index + 1,
+                    tabs.len(),
+                ));
+            }
+        }
     }
 
     /// Refresh tab labels from each pane's foreground process / OSC title.
@@ -618,17 +956,28 @@ impl Workspace {
         let tabs = self.tabs.borrow();
         let Some(tab) = tabs.get(idx) else { return };
         let text = tab.label.text().to_string();
+        let target = tab.leaves.first().map(|leaf| leaf.term.clone());
+        let pane_count = tab.leaves.len();
         let total = tabs.len();
         drop(tabs);
-        if let Some(term) = self.focused_terminal() {
-            let msg = format!("{text}, tab {} of {total}", idx + 1);
-            // Standard AT-SPI path: move focus to the tab's terminal and
-            // give it that label, so Orca/Linda speak it as the focused
-            // object. The explicit announcement covers readers that
-            // honour gtk_accessible_announce.
-            term.imp().set_accessible_label(&msg);
+        if let Some(term) = target {
+            let msg = format!("{text}, tab {} of {total}, pane 1 of {pane_count}", idx + 1);
+            // Move AT-SPI focus to the selected tab's terminal. Its stable
+            // accessible name identifies the pane; the one-shot announcement
+            // adds the tab title for screen readers that support it.
             term.imp().set_focus_announce(msg);
-            focus_deferred(&term);
+            let weak_state = self.self_ref.borrow().clone();
+            let weak_term = term.downgrade();
+            glib::idle_add_local_once(move || {
+                if let (Some(state), Some(term)) = (
+                    weak_state.as_ref().and_then(std::rc::Weak::upgrade),
+                    weak_term.upgrade(),
+                ) {
+                    if state.notebook.current_page() == Some(idx as u32) {
+                        term.grab_focus();
+                    }
+                }
+            });
             let title = term.imp().current_title();
             self.window.set_title(title.as_deref().or(Some("Pibble")));
         }
@@ -726,12 +1075,22 @@ impl Workspace {
     }
 
     fn save_workspace(&self) {
-        let Some(path) = Config::workspace_path() else {
+        let Some(path) = self.workspace_path() else {
             return;
         };
         let mut content = String::new();
         for (i, tab) in self.tabs.borrow().iter().enumerate() {
             content.push_str(&format!("tab{i}={}\n", serialize_pane(&tab.root)));
+            for (j, term) in collect_terminals(&tab.root).iter().enumerate() {
+                if let Some(name) = tab.leaves.iter()
+                    .find(|leaf| leaf.term == *term)
+                    .and_then(|leaf| leaf.session_name.as_deref()) {
+                    content.push_str(&format!("pane{i}_{j}={name}\n"));
+                }
+            }
+        }
+        for (i, name) in self.detached.borrow().iter().enumerate() {
+            content.push_str(&format!("detached{i}={name}\n"));
         }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -739,23 +1098,51 @@ impl Workspace {
         if terminal_widget::debug_enabled() {
             eprintln!("[pibble] save workspace:\n{content}");
         }
-        if let Err(e) = std::fs::write(&path, content) {
+        let tmp = path.with_extension("tmp");
+        if let Err(e) = std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, &path)) {
             eprintln!("[pibble] failed to save workspace: {e}");
         }
     }
 
-    fn load_workspace_exprs() -> Vec<String> {
-        let Some(path) = Config::workspace_path() else {
-            return vec!["L".to_string()];
+    fn workspace_path(&self) -> Option<PathBuf> {
+        let path = Config::workspace_path()?;
+        Some(match &self.session_name {
+            Some(name) => path.with_file_name(format!("workspace-{name}.toml")),
+            None => path,
+        })
+    }
+
+    fn load_workspace_exprs(&self) -> Vec<(String, Vec<String>)> {
+        let Some(path) = self.workspace_path() else {
+            return vec![("L".to_string(), Vec::new())];
         };
         let Ok(text) = std::fs::read_to_string(&path) else {
-            return vec!["L".to_string()];
+            return vec![("L".to_string(), Vec::new())];
         };
         let mut tabs: Vec<(usize, String)> = Vec::new();
+        let mut panes = std::collections::HashMap::<(usize, usize), String>::new();
+        let mut detached = Vec::<(usize, String)>::new();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
+            if let Some(index) = key.trim().strip_prefix("detached")
+                .and_then(|n| n.parse::<usize>().ok()) {
+                if valid_session_name(value.trim()) {
+                    detached.push((index, value.trim().to_string()));
+                }
+                continue;
+            }
+            if let Some(indices) = key.trim().strip_prefix("pane") {
+                if let Some((i, j)) = indices.split_once('_') {
+                    if let (Ok(i), Ok(j)) = (i.parse(), j.parse()) {
+                        if valid_session_name(value.trim()) {
+                            panes.insert((i, j), value.trim().to_string());
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(idx) = key
                 .trim()
                 .strip_prefix("tab")
@@ -772,11 +1159,17 @@ impl Workspace {
             };
             tabs.push((idx, expr));
         }
+        detached.sort_by_key(|(i, _)| *i);
+        *self.detached.borrow_mut() = detached.into_iter().map(|(_, name)| name).collect();
         if tabs.is_empty() {
-            return vec!["L".to_string()];
+            return vec![("L".to_string(), Vec::new())];
         }
         tabs.sort_by_key(|(i, _)| *i);
-        tabs.into_iter().map(|(_, e)| e).collect()
+        tabs.into_iter().map(|(i, e)| {
+            let count = e.chars().filter(|c| *c == 'L').count();
+            let names = (0..count).map(|j| panes.remove(&(i, j)).unwrap_or_default()).collect();
+            (e, names)
+        }).collect()
     }
 
     fn terminate_all(&self) {
@@ -788,7 +1181,7 @@ impl Workspace {
     }
 }
 
-fn build_window(app: &gtk4::Application, config: &Config) {
+fn build_window(app: &gtk4::Application, config: &Config, command: &[String], session_name: Option<&str>) {
     if let Some(win) = app.active_window() {
         win.present();
         return;
@@ -869,6 +1262,8 @@ fn build_window(app: &gtk4::Application, config: &Config) {
         "Next Command (Alt+Down)",
         "Copy Selection (Ctrl+Shift+C)",
         "Close Pane (Ctrl+Alt+W)",
+        "Detach Pane (Ctrl+Shift+D)",
+        "Reattach Last Pane (Ctrl+Shift+R)",
     ] {
         let row = gtk4::ListBoxRow::new();
         row.set_child(Some(&gtk4::Label::new(Some(label))));
@@ -878,6 +1273,12 @@ fn build_window(app: &gtk4::Application, config: &Config) {
 
     let state = Rc::new(Workspace {
         config: config.clone(),
+        initial_command: RefCell::new((!command.is_empty()).then(|| command.to_vec())),
+        session_name: session_name.map(str::to_string),
+        restoring: Cell::new(false),
+        close_confirmed: Cell::new(false),
+        confirm_pending: Cell::new(false),
+        detached: RefCell::new(Vec::new()),
         window: window.clone(),
         notebook: notebook.clone(),
         tabs: RefCell::new(Vec::new()),
@@ -886,7 +1287,7 @@ fn build_window(app: &gtk4::Application, config: &Config) {
         search_entry: search_entry.clone(),
         palette: palette.clone(),
         palette_list: list.clone(),
-        palette_actions: RefCell::new((0..9).map(PaletteAction::Builtin).collect()),
+        palette_actions: RefCell::new((0..11).map(PaletteAction::Builtin).collect()),
         lua: RefCell::new(None),
         self_ref: RefCell::new(None),
     });
@@ -967,6 +1368,8 @@ fn build_window(app: &gtk4::Application, config: &Config) {
                 }
                 Some(PaletteAction::Builtin(7)) => st.copy_focused(),
                 Some(PaletteAction::Builtin(8)) => st.close_pane(),
+                Some(PaletteAction::Builtin(9)) => st.detach_pane(),
+                Some(PaletteAction::Builtin(10)) => st.reattach_pane(),
                 Some(PaletteAction::Lua(name)) => {
                     if let Some(lua) = st.lua.borrow().as_ref() {
                         if let Err(e) = lua.call(&name) {
@@ -1060,6 +1463,14 @@ fn build_window(app: &gtk4::Application, config: &Config) {
                     }
                     true
                 }
+                (true, true, _, Key::d) | (true, true, _, Key::D) => {
+                    st.detach_pane();
+                    true
+                }
+                (true, true, _, Key::r) | (true, true, _, Key::R) => {
+                    st.reattach_pane();
+                    true
+                }
                 (true, _, _, Key::Tab) => {
                     let next = (st.current_index() + 1) % st.tabs.borrow().len().max(1);
                     st.notebook.set_current_page(Some(next as u32));
@@ -1086,10 +1497,25 @@ fn build_window(app: &gtk4::Application, config: &Config) {
         window.add_controller(keys);
     }
 
-    // Clean shutdown: terminate every shell child on window close.
+    // Clean shutdown: ask before interrupting foreground tasks.
     {
         let st = Rc::clone(&state);
         window.connect_close_request(move |_| {
+            if !st.close_confirmed.get() {
+                let tasks: Vec<String> = if st.session_name.is_some() { Vec::new() } else {
+                    (0..st.tabs.borrow().len()).flat_map(|idx| st.tasks_in_tab(idx)).collect()
+                };
+                if !tasks.is_empty() {
+                    let weak = st.self_ref.borrow().clone();
+                    st.confirm_tasks(tasks, move || {
+                        if let Some(ws) = weak.as_ref().and_then(std::rc::Weak::upgrade) {
+                            ws.close_confirmed.set(true);
+                            ws.window.close();
+                        }
+                    });
+                    return glib::Propagation::Stop;
+                }
+            }
             if terminal_widget::debug_enabled() {
                 eprintln!("[pibble] close-request received");
             }
@@ -1100,10 +1526,26 @@ fn build_window(app: &gtk4::Application, config: &Config) {
 
     window.present();
 
-    // Restore workspace layout (tabs/splits), at least one tab.
-    for expr in Workspace::load_workspace_exprs() {
-        state.new_tab_expr(&expr);
+    // Restore workspace layout (tabs/splits), at least one tab. A CLI
+    // command must never be consumed by a restored pane: with a saved
+    // workspace it opens in its own new tab instead; with no saved
+    // workspace the default first tab is the fresh-start tab and takes it.
+    let restored = state.load_workspace_exprs();
+    let had_workspace = state.workspace_path().is_some_and(|p| p.exists());
+    if had_workspace {
+        state.restoring.set(true);
     }
+    for (expr, names) in restored {
+        state.new_tab_expr_with_sessions(&expr, &names);
+    }
+    state.restoring.set(false);
+    if had_workspace
+        && state.session_name.is_none()
+        && state.initial_command.borrow().is_some()
+    {
+        state.new_tab(None);
+    }
+    state.save_workspace();
     if state.tabs.borrow().is_empty() {
         state.new_tab(None);
     }

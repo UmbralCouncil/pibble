@@ -8,7 +8,7 @@
 
 use crate::accessibility::{self, Granularity};
 use crate::app::command_blocks::CommandBlocks;
-use crate::app::keys::{encode_kitty, translate, KeyAction};
+use crate::app::keys::{encode_kitty, translate_with_cursor_mode, KeyAction};
 use crate::config::Config;
 use crate::pty::{Session, SessionEvent};
 use crate::render;
@@ -51,9 +51,42 @@ struct Inner {
     title: Option<String>,
     focus_announce: Option<String>,
     last_blink: std::time::Instant,
+    /// Damage tracking (GPU renderer Phase 1): last presented content
+    /// generation per absolute line, and the viewport rows found damaged
+    /// by the most recent snapshot. The GSK renderer still paints every
+    /// row; this records what *would* need repainting.
+    presented_rows: std::collections::HashMap<usize, u64>,
+    presented_dims: (usize, usize),
+    last_damaged_rows: Vec<usize>,
 }
 
 impl Inner {
+    /// Diff a fresh snapshot against the rows last presented and return
+    /// the damaged viewport-row indices. Updates the presented map so the
+    /// next call only reports changes since this frame. A grid resize
+    /// invalidates everything (conservative, correct).
+    fn record_presented(&mut self, snap: &crate::terminal::Snapshot) -> Vec<usize> {
+        if self.presented_dims != (snap.cols, snap.rows) {
+            self.presented_rows.clear();
+            self.presented_dims = (snap.cols, snap.rows);
+        }
+        let mut damaged = Vec::new();
+        for (r, (id, gen)) in snap.row_ids.iter().zip(&snap.row_gens).enumerate() {
+            if self.presented_rows.get(id) != Some(gen) {
+                damaged.push(r);
+            }
+            self.presented_rows.insert(*id, *gen);
+        }
+        // Bound growth across long sessions with heavy eviction churn:
+        // ids are absolute and only ever grow, so reset wholesale well
+        // past any plausible presented window.
+        if self.presented_rows.len() > 1_000_000 {
+            self.presented_rows.clear();
+        }
+        self.last_damaged_rows = damaged.clone();
+        damaged
+    }
+
     fn invalidate_text(&mut self) {
         self.text_cache = None;
     }
@@ -81,6 +114,17 @@ pub mod imp {
     }
 
     impl TerminalWidgetImp {
+        pub(super) fn active_task_name(&self) -> Option<String> {
+            let inner = self.inner.borrow();
+            let session = inner.session.as_ref()?;
+            if session.has_exited() { return None; }
+            let name = session.foreground_comm()?;
+            let base = name.rsplit('/').next().unwrap_or(&name);
+            if matches!(base, "bash" | "zsh" | "fish" | "sh" | "dash" | "tmux" | "-bash" | "-zsh" | "-fish") {
+                None
+            } else { Some(name) }
+        }
+
         pub(super) fn configure(&self, config: Config) {
             let mut inner = self.inner.borrow_mut();
             inner.term = new_engine(config.columns, config.rows, config.scrollback);
@@ -95,19 +139,34 @@ pub mod imp {
 
         /// Spawn the shell and start polling PTY events on the main loop.
         pub(super) fn start(&self) {
+            self.start_with_command(None);
+        }
+
+        pub(super) fn start_with_command(&self, command: Option<&[String]>) {
             {
                 let cfg = self.inner.borrow().config.clone();
                 let (cols, rows) = (cfg.columns, cfg.rows);
-                let spawned = match &cfg.ssh_host {
-                    Some(host) => {
-                        let ssh = crate::pty::resolve_shell_in(
-                            Some("ssh"),
+                let spawned = match command {
+                    Some([program, args @ ..]) => {
+                        let path = crate::pty::resolve_shell_in(
+                            Some(program),
                             None,
                             std::env::var("PATH").ok().as_deref(),
                         );
-                        Session::spawn_with(&ssh, &[host.as_str()], cols, rows)
+                        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                        Session::spawn_with(&path, &args, cols, rows)
                     }
-                    None => Session::spawn_shell(cfg.shell.as_deref(), cols, rows),
+                    _ => match &cfg.ssh_host {
+                        Some(host) => {
+                            let ssh = crate::pty::resolve_shell_in(
+                                Some("ssh"),
+                                None,
+                                std::env::var("PATH").ok().as_deref(),
+                            );
+                            Session::spawn_with(&ssh, &[host.as_str()], cols, rows)
+                        }
+                        None => Session::spawn_shell(cfg.shell.as_deref(), cols, rows),
+                    },
                 };
                 match spawned {
                     Ok(session) => {
@@ -826,7 +885,11 @@ pub mod imp {
                     return true;
                 }
             }
-            let action = translate(key, modifiers);
+            let action = translate_with_cursor_mode(
+                key,
+                modifiers,
+                self.inner.borrow().term.application_cursor_keys(),
+            );
             // Terminal-level clipboard shortcuts take precedence over
             // kitty encoding (an app requesting disambiguation must not
             // be able to shadow Ctrl+Shift+C/V copy/paste).
@@ -942,6 +1005,9 @@ pub mod imp {
                     title: None,
                     focus_announce: None,
                     last_blink: std::time::Instant::now(),
+                    presented_rows: std::collections::HashMap::new(),
+                    presented_dims: (0, 0),
+                    last_damaged_rows: Vec::new(),
                 }),
             }
         }
@@ -960,7 +1026,6 @@ pub mod imp {
                     if let Some(w) = weak.upgrade() {
                         w.imp().inner.borrow_mut().cell_w = 0.0;
                         w.queue_resize();
-                        w.grab_focus();
                     }
                 });
             }
@@ -1324,6 +1389,10 @@ pub mod imp {
             };
             let use_cache = std::env::var_os("PIBBLE_NO_LAYOUT_CACHE").is_none();
             let mut inner = self.inner.borrow_mut();
+            let damaged = inner.record_presented(&snap);
+            if debug_enabled() {
+                eprintln!("[pibble] damaged rows: {damaged:?}");
+            }
             render::paint(
                 gtk_snapshot,
                 &obj_upcast(self),
@@ -1463,11 +1532,17 @@ impl Default for TerminalWidget {
 }
 
 impl TerminalWidget {
+    pub fn active_task_name(&self) -> Option<String> {
+        self.imp().active_task_name()
+    }
     pub fn configure(&self, config: Config) {
         self.imp().configure(config)
     }
     pub fn start(&self) {
         self.imp().start()
+    }
+    pub fn start_with_command(&self, command: Option<&[String]>) {
+        self.imp().start_with_command(command)
     }
     pub fn terminate(&self) {
         self.imp().terminate()

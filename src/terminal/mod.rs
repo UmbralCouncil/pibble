@@ -143,6 +143,17 @@ pub struct CursorPos {
 pub struct Snapshot {
     /// Viewport rows, top first. Each row has exactly `cols` cells.
     pub lines: Vec<Vec<CellSnap>>,
+    /// Absolute line index for each viewport row (parallel to `lines`).
+    /// Indices follow the engine's line numbering and shift when history
+    /// evicts; treat them as identity hints for damage tracking, not as
+    /// stable addresses across calls.
+    pub row_ids: Vec<usize>,
+    /// Content generation per viewport row (parallel to `lines`): a
+    /// deterministic hash of the row's resolved cells. Identical rows
+    /// produce identical generations across snapshots, so a renderer can
+    /// diff successive snapshots row-by-row and repaint only rows whose
+    /// generation changed. Additive only — never affects cell contents.
+    pub row_gens: Vec<u64>,
     pub cursor: Option<CursorPos>,
     pub cols: usize,
     pub rows: usize,
@@ -300,6 +311,10 @@ pub trait TerminalEngine {
     fn keyboard_modes(&self) -> u32 {
         0
     }
+    /// Whether DEC application cursor key mode (DECCKM) is active.
+    fn application_cursor_keys(&self) -> bool {
+        false
+    }
     /// Whether the application requested DEC focus-in/focus-out reports.
     fn focus_reporting(&self) -> bool {
         false
@@ -409,6 +424,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn row_generations_track_content() {
+        let mut t = state();
+        let a = t.snapshot(0);
+        let b = t.snapshot(0);
+        assert_eq!(a.row_ids, b.row_ids);
+        assert_eq!(a.row_gens, b.row_gens, "unchanged rows keep generations");
+
+        t.feed(b"x");
+        let c = t.snapshot(0);
+        let changed: Vec<usize> = (0..c.rows)
+            .filter(|&r| c.row_gens[r] != a.row_gens[r])
+            .collect();
+        assert_eq!(changed, vec![0], "only the written row is damaged");
+
+        t.feed(b"\r\ny");
+        let d = t.snapshot(0);
+        assert_ne!(d.row_gens[1], c.row_gens[1]);
+        assert_eq!(d.row_gens[0], c.row_gens[0], "untouched row stable");
+
+        // Scrolling shifts which absolute lines are visible; ids point at
+        // the shifted lines (use a 2-row engine so history exists).
+        let mut t2 = new_pibble_engine(10, 2, 10);
+        t2.feed(b"a\r\nb\r\nc");
+        let live = t2.snapshot(0);
+        let scrolled = t2.snapshot(1);
+        assert_eq!(scrolled.row_ids.len(), scrolled.rows);
+        assert_eq!(scrolled.row_ids[0] + 1, live.row_ids[0]);
     }
 
     #[test]
