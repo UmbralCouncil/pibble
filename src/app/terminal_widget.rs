@@ -44,6 +44,8 @@ struct Inner {
     layout_cache: render::LayoutCache,
     command_blocks: CommandBlocks,
     blink_on: bool,
+    last_pointer: (f64, f64),
+    scroll_adj: Option<gtk4::Adjustment>,
     title: Option<String>,
     last_blink: std::time::Instant,
 }
@@ -220,6 +222,7 @@ pub mod imp {
                 );
             }
             obj.queue_draw();
+            self.sync_scrollbar();
         }
 
         /// OSC 8 hyperlink URI covering a text-projection char offset.
@@ -562,6 +565,56 @@ pub mod imp {
             drop(inner);
             obj.queue_draw();
             self.update_accessible_context();
+            self.sync_scrollbar();
+        }
+
+        /// (scroll_offset, history_size, rows, total_lines)
+        pub fn scroll_state(&self) -> (usize, usize, usize, usize) {
+            let inner = self.inner.borrow();
+            (
+                inner.scroll_offset,
+                inner.term.history_size(),
+                inner.term.rows(),
+                inner.term.total_lines(),
+            )
+        }
+
+        pub fn attach_scrollbar(&self, adj: gtk4::Adjustment) {
+            self.inner.borrow_mut().scroll_adj = Some(adj);
+            self.sync_scrollbar();
+        }
+
+        pub fn sync_scrollbar(&self) {
+            let (offset, _hist, rows, total) = self.scroll_state();
+            let adj = self.inner.borrow().scroll_adj.clone();
+            if let Some(adj) = adj {
+                adj.set_upper(total as f64);
+                adj.set_page_size(rows as f64);
+                adj.set_value((total - rows).saturating_sub(offset) as f64);
+            }
+        }
+
+        /// Set scroll offset from a scrollbar's top-line value.
+        /// Returns true if the offset changed.
+        pub fn set_scroll_from_top(&self, top: usize) -> bool {
+            let changed = {
+                let mut inner = self.inner.borrow_mut();
+                let total = inner.term.total_lines();
+                let rows = inner.term.rows();
+                let history = inner.term.history_size();
+                let offset = (total - rows).saturating_sub(top).min(history);
+                if offset == inner.scroll_offset {
+                    false
+                } else {
+                    inner.scroll_offset = offset;
+                    true
+                }
+            };
+            if changed {
+                self.obj().queue_draw();
+                self.update_accessible_context();
+            }
+            changed
         }
 
         fn ensure_metrics(&self) {
@@ -729,6 +782,25 @@ pub mod imp {
             {
                 return self.extend_selection(key);
             }
+            // On the alternate screen, paging/scroll keys belong to the
+            // application (TUI scrollback), not our scrollback buffer
+            // (which is empty there by definition).
+            if self.inner.borrow().term.on_alternate_screen() {
+                let shift_only = modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                    && !modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                    && !modifiers.contains(gdk::ModifierType::ALT_MASK);
+                let seq: Option<&[u8]> = match key {
+                    gdk::Key::Page_Up => Some(b"\x1b[5~"),
+                    gdk::Key::Page_Down => Some(b"\x1b[6~"),
+                    gdk::Key::Up if shift_only => Some(b"\x1b[1;2A"),
+                    gdk::Key::Down if shift_only => Some(b"\x1b[1;2B"),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    self.write_input(seq);
+                    return true;
+                }
+            }
             let action = translate(key, modifiers);
             // Terminal-level clipboard shortcuts take precedence over
             // kitty encoding (an app requesting disambiguation must not
@@ -838,6 +910,8 @@ pub mod imp {
                     layout_cache: render::LayoutCache::default(),
                     command_blocks: CommandBlocks::new(),
                     blink_on: true,
+                    last_pointer: (0.0, 0.0),
+                    scroll_adj: None,
                     title: None,
                     last_blink: std::time::Instant::now(),
                 }),
@@ -1011,6 +1085,16 @@ pub mod imp {
             // Wheel scrolling through scrollback.
             let scroll = EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
             let weak = obj.downgrade();
+            {
+                let motion = gtk4::EventControllerMotion::new();
+                let weak_m = obj.downgrade();
+                motion.connect_motion(move |_, x, y| {
+                    if let Some(w) = weak_m.upgrade() {
+                        w.imp().inner.borrow_mut().last_pointer = (x, y);
+                    }
+                });
+                obj.add_controller(motion);
+            }
             scroll.connect_scroll(move |_, _dx, dy| {
                 let Some(w) = weak.upgrade() else {
                     return glib::Propagation::Stop;
@@ -1019,6 +1103,40 @@ pub mod imp {
                 // offset); dy>0 is wheel-down (toward the live bottom).
                 // (Previously inverted: wheel-up saturated at the bottom
                 // and appeared completely dead.)
+                // Mouse reporting on: the application owns the wheel.
+                // Forward as SGR (1006) or X10 mouse press events using
+                // the last known pointer position.
+                {
+                    let inner = w.imp().inner.borrow();
+                    if inner.term.mouse_reporting() {
+                        let sgr = inner.term.sgr_mouse();
+                        let (x, y) = inner.last_pointer;
+                        let (cw, ch) = (inner.cell_w.max(1.0), inner.cell_h.max(1.0));
+                        let col = (((x / cw) as i32) + 1).clamp(1, 223);
+                        let row = (((y / ch) as i32) + 1).clamp(1, 223);
+                        drop(inner);
+                        let button = if dy < 0.0 { 64 } else { 65 };
+                        let bytes = if sgr {
+                            format!("\x1b[<{};{};{}M", button, col, row).into_bytes()
+                        } else {
+                            vec![
+                                0x1b,
+                                b'[',
+                                b'M',
+                                (button + 32) as u8,
+                                (col + 32) as u8,
+                                (row + 32) as u8,
+                            ]
+                        };
+                        w.imp().write_input(&bytes);
+                        return glib::Propagation::Stop;
+                    }
+                    if inner.term.on_alternate_screen() {
+                        // No mouse reporting + alt screen: nothing to
+                        // scroll in our buffer; let the event pass on.
+                        return glib::Propagation::Proceed;
+                    }
+                }
                 let lines = if dy < 0.0 {
                     3
                 } else if dy > 0.0 {

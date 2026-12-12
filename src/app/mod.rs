@@ -31,14 +31,139 @@ pub fn run() -> ExitCode {
     app.run_with_args::<&str>(&[]).into()
 }
 
+/// One terminal pane: terminal widget plus its scrollbar/adjustment.
+#[derive(Clone)]
+#[allow(dead_code)] // kept alive for widget lifetime; GTK reads them
+struct Leaf {
+    term: TerminalWidget,
+    scrollbar: gtk4::Scrollbar,
+    adjustment: gtk4::Adjustment,
+}
+
+impl Leaf {
+    fn clone_leaf(&self) -> Self {
+        self.clone()
+    }
+}
+
 struct TabPage {
     number: usize,
-    primary: TerminalWidget,
-    second: Option<TerminalWidget>,
-    split: Option<gtk4::Orientation>,
-    paned: Option<gtk4::Paned>,
+    /// Root widget of the pane tree (padded leaf box or nested paneds).
+    root: gtk4::Widget,
+    leaves: Vec<Leaf>,
     label: gtk4::Label,
     label_box: gtk4::Box,
+}
+
+/// Max nesting depth of paneds above a leaf (root split = depth 1).
+const MAX_PANE_DEPTH: usize = 2;
+/// Max panes per tab.
+const MAX_PANES_PER_TAB: usize = 3;
+
+fn set_paned_child(paned: &gtk4::Paned, is_start: bool, child: Option<&gtk4::Widget>) {
+    if is_start {
+        paned.set_start_child(child);
+    } else {
+        paned.set_end_child(child);
+    }
+}
+
+/// The child of `paned` that is not `child` (by widget identity).
+fn other_child(paned: &gtk4::Paned, child: &gtk4::Widget) -> Option<gtk4::Widget> {
+    if paned.start_child().as_ref() == Some(child) {
+        paned.end_child()
+    } else {
+        paned.start_child()
+    }
+}
+
+/// True when the sibling of `child` in `paned` is a leaf padded box
+/// (i.e. the paned is a simple two-leaf split, safe to collapse).
+fn sibling_is_leaf(paned: &gtk4::Paned, child: &gtk4::Widget) -> bool {
+    match other_child(paned, child) {
+        Some(sib) => sib.downcast::<gtk4::Box>().is_ok(),
+        None => false,
+    }
+}
+
+/// Number of ancestor paneds above a leaf's padded box (root leaf = 0,
+/// leaf in a root split = 1, nested split leaf = 2).
+fn leaf_depth(box_widget: &gtk4::Widget) -> usize {
+    let mut depth = 0;
+    let mut cur = box_widget.parent();
+    while let Some(w) = cur {
+        if w.clone().downcast::<gtk4::Paned>().is_ok() {
+            depth += 1;
+        }
+        cur = w.parent();
+    }
+    depth
+}
+
+/// All terminal widgets in a subtree rooted at `w`.
+fn collect_terminals(w: &gtk4::Widget) -> Vec<TerminalWidget> {
+    let mut out = Vec::new();
+    if let Ok(term) = w.clone().dynamic_cast::<TerminalWidget>() {
+        out.push(term);
+        return out;
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        out.extend(collect_terminals(&c));
+        child = c.next_sibling();
+    }
+    out
+}
+
+/// First (or last, when `last`) terminal in a subtree.
+fn edge_terminal(w: &gtk4::Widget, last: bool) -> Option<TerminalWidget> {
+    if let Ok(term) = w.clone().dynamic_cast::<TerminalWidget>() {
+        return Some(term);
+    }
+    if let Ok(paned) = w.clone().downcast::<gtk4::Paned>() {
+        let child = if last {
+            paned.end_child()
+        } else {
+            paned.start_child()
+        };
+        return child.and_then(|c| edge_terminal(&c, last));
+    }
+    // Padded leaf box: first child is the terminal.
+    w.first_child().and_then(|c| edge_terminal(&c, last))
+}
+
+/// Serialize a pane subtree: `L` leaf, `H(a,b)` side-by-side,
+/// `V(a,b)` stacked. Padded leaf boxes descend to their terminal.
+fn serialize_pane(w: &gtk4::Widget) -> String {
+    if w.clone().dynamic_cast::<TerminalWidget>().is_ok() {
+        return "L".to_string();
+    }
+    if let Ok(paned) = w.clone().downcast::<gtk4::Paned>() {
+        if terminal_widget::debug_enabled() {
+            eprintln!(
+                "[pibble] serialize paned orientation={:?}",
+                paned.orientation()
+            );
+        }
+        let tag = if paned.orientation() == gtk4::Orientation::Horizontal {
+            'H'
+        } else {
+            'V'
+        };
+        let a = paned
+            .start_child()
+            .map(|c| serialize_pane(&c))
+            .unwrap_or_else(|| "L".into());
+        let b = paned
+            .end_child()
+            .map(|c| serialize_pane(&c))
+            .unwrap_or_else(|| "L".into());
+        return format!("{tag}({a},{b})");
+    }
+    match w.first_child() {
+        Some(child) => serialize_pane(&child),
+        None => "L".to_string(),
+    }
 }
 
 /// Unparent a widget from whatever container currently holds it
@@ -49,13 +174,14 @@ fn detach_widget(w: &gtk4::Widget) {
 
 /// Wrap a terminal in a padded card box (visual breathing room; the
 /// widget's CSS class clips it to rounded corners).
-fn padded(term: &TerminalWidget) -> gtk4::Box {
+fn padded(term: &TerminalWidget, scrollbar: &gtk4::Scrollbar) -> gtk4::Box {
     let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     b.set_margin_start(6);
     b.set_margin_end(6);
     b.set_margin_top(6);
     b.set_margin_bottom(6);
     b.append(term);
+    b.append(scrollbar);
     // Clicks on the card margin focus the terminal inside (the widget's
     // own click gesture only fires inside its allocation).
     let click = gtk4::GestureClick::new();
@@ -112,6 +238,32 @@ impl Workspace {
         term
     }
 
+    /// Create a terminal + scrollbar leaf and its padded card box.
+    fn make_leaf(&self) -> (Leaf, gtk4::Box) {
+        let term = self.make_terminal();
+        let adjustment = gtk4::Adjustment::new(0.0, 0.0, 100.0, 1.0, 10.0, 24.0);
+        let scrollbar = gtk4::Scrollbar::new(gtk4::Orientation::Vertical, Some(&adjustment));
+        scrollbar.set_hexpand(false);
+        term.imp().attach_scrollbar(adjustment.clone());
+        {
+            let weak = term.downgrade();
+            adjustment.connect_value_changed(move |adj| {
+                if let Some(t) = weak.upgrade() {
+                    t.imp().set_scroll_from_top(adj.value() as usize);
+                }
+            });
+        }
+        let b = padded(&term, &scrollbar);
+        (
+            Leaf {
+                term,
+                scrollbar,
+                adjustment,
+            },
+            b,
+        )
+    }
+
     fn tab_label_widget(&self, number: usize) -> (gtk4::Box, gtk4::Label) {
         let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let label = gtk4::Label::new(Some(&format!("Shell {number}")));
@@ -142,55 +294,90 @@ impl Workspace {
         }
         self.notebook.remove_page(Some(idx as u32));
         let tab = self.tabs.borrow_mut().remove(idx);
-        tab.primary.terminate();
-        if let Some(second) = &tab.second {
-            second.terminate();
+        for leaf in &tab.leaves {
+            leaf.term.terminate();
         }
         self.save_workspace();
     }
 
     fn new_tab(&self, split: Option<gtk4::Orientation>) {
+        let expr = match split {
+            None => "L",
+            Some(gtk4::Orientation::Horizontal) => "H(L,L)",
+            Some(gtk4::Orientation::Vertical) => "V(L,L)",
+            _ => "L",
+        };
+        self.new_tab_expr(expr);
+    }
+
+    fn new_tab_expr(&self, expr: &str) {
         let number = {
             let mut c = self.tab_counter.borrow_mut();
             *c += 1;
             *c
         };
-        let primary = self.make_terminal();
-        let (root, second, paned_widget) = match split {
-            Some(orientation) => {
-                let second = self.make_terminal();
-                let paned = gtk4::Paned::new(orientation);
-                paned.set_hexpand(true);
-                paned.set_vexpand(true);
-                paned.set_start_child(Some(&padded(&primary)));
-                paned.set_end_child(Some(&padded(&second)));
-                paned.set_position(300);
-                (
-                    paned.clone().upcast::<gtk4::Widget>(),
-                    Some(second),
-                    Some(paned),
-                )
-            }
-            None => (padded(&primary).upcast::<gtk4::Widget>(), None, None),
-        };
+        let (root, leaves) = self.build_pane_expr(expr);
         let (label_box, label) = self.tab_label_widget(number);
         let page = self.notebook.append_page(&root, Some(&label_box));
+        for leaf in &leaves {
+            leaf.term.start();
+        }
         self.tabs.borrow_mut().push(TabPage {
             number,
-            primary: primary.clone(),
-            second,
-            split,
-            paned: paned_widget,
+            root,
+            leaves,
             label,
             label_box,
         });
-        if let Some(second) = &self.tabs.borrow().last().unwrap().second {
-            second.start();
-        }
-        primary.start();
         self.notebook.set_current_page(Some(page));
-        focus_deferred(&primary);
+        if let Some(first) = self.tabs.borrow().last().and_then(|t| t.leaves.first()) {
+            focus_deferred(&first.term);
+        }
         self.save_workspace();
+    }
+
+    /// Build a pane tree from a serialized expression:
+    /// `L` leaf, `H(a,b)` side-by-side paned, `V(a,b)` stacked paned.
+    fn build_pane_expr(&self, expr: &str) -> (gtk4::Widget, Vec<Leaf>) {
+        fn parse(ws: &Workspace, chars: &[char], pos: &mut usize) -> (gtk4::Widget, Vec<Leaf>) {
+            match chars.get(*pos) {
+                Some('H') | Some('V') => {
+                    let orient = if chars[*pos] == 'H' {
+                        gtk4::Orientation::Horizontal
+                    } else {
+                        gtk4::Orientation::Vertical
+                    };
+                    *pos += 1;
+                    if chars.get(*pos) == Some(&'(') {
+                        *pos += 1;
+                    }
+                    let (w1, mut l1) = parse(ws, chars, pos);
+                    if chars.get(*pos) == Some(&',') {
+                        *pos += 1;
+                    }
+                    let (w2, mut l2) = parse(ws, chars, pos);
+                    if chars.get(*pos) == Some(&')') {
+                        *pos += 1;
+                    }
+                    let paned = gtk4::Paned::new(orient);
+                    paned.set_hexpand(true);
+                    paned.set_vexpand(true);
+                    paned.set_start_child(Some(&w1));
+                    paned.set_end_child(Some(&w2));
+                    paned.set_position(300);
+                    l1.append(&mut l2);
+                    (paned.upcast::<gtk4::Widget>(), l1)
+                }
+                _ => {
+                    *pos += 1; // consume 'L' (or a malformed char)
+                    let (leaf, b) = ws.make_leaf();
+                    (b.upcast::<gtk4::Widget>(), vec![leaf])
+                }
+            }
+        }
+        let chars: Vec<char> = expr.chars().collect();
+        let mut pos = 0usize;
+        parse(self, &chars, &mut pos)
     }
 
     fn current_index(&self) -> usize {
@@ -208,72 +395,198 @@ impl Workspace {
         }
     }
 
+    /// Split the focused pane (or collapse it back if it is already in a
+    /// paned of the requested orientation whose sibling is a leaf).
+    /// Nesting depth is capped at MAX_PANE_DEPTH, panes/tab at
+    /// MAX_PANES_PER_TAB (refusals are silent no-ops).
     fn toggle_split(&self, orientation: gtk4::Orientation) {
         let idx = self.current_index();
-        let (number, primary, existing_second, existing_split, existing_paned) = {
-            let tabs = self.tabs.borrow();
-            let Some(tab) = tabs.get(idx) else { return };
-            (
-                tab.number,
-                tab.primary.clone(),
-                tab.second.clone(),
-                tab.split,
-                tab.paned.clone(),
-            )
+        let Some(focused) = self.focused_terminal() else {
+            return;
         };
-        // Detach both panes from any existing paned FIRST: GTK refuses
-        // to reparent a widget that still has a parent (crash cause).
-        if let Some(paned) = &existing_paned {
-            paned.set_start_child(None::<&gtk4::Widget>);
-            paned.set_end_child(None::<&gtk4::Widget>);
-        }
-        if let Some(second) = &existing_second {
-            second.terminate();
-        }
-        self.notebook.remove_page(Some(idx as u32));
-        // The primary may still be inside its old padded box (page root
-        // was the box, not the terminal) — detach before re-wrapping.
-        detach_widget(&primary.clone().upcast::<gtk4::Widget>());
-        if existing_split == Some(orientation) {
-            let (label_box, label) = self.tab_label_widget(number);
-            self.notebook.insert_page(
-                &padded(&primary).upcast::<gtk4::Widget>(),
-                Some(&label_box),
-                Some(idx as u32),
-            );
-            self.notebook.set_current_page(Some(idx as u32));
-            if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
-                tab.second = None;
-                tab.split = None;
-                tab.paned = None;
-                tab.label = label;
-                tab.label_box = label_box;
+        let Some(box_widget) = focused.parent() else {
+            return;
+        };
+        let parent = box_widget.parent();
+        let paned = parent
+            .clone()
+            .and_then(|w| w.downcast::<gtk4::Paned>().ok());
+        match paned {
+            Some(paned)
+                if paned.orientation() == orientation && sibling_is_leaf(&paned, &box_widget) =>
+            {
+                self.collapse_paned(idx, &paned, &box_widget);
             }
-            focus_deferred(&primary);
-        } else {
-            let second = self.make_terminal();
-            let paned = gtk4::Paned::new(orientation);
-            paned.set_hexpand(true);
-            paned.set_vexpand(true);
-            paned.set_start_child(Some(&padded(&primary)));
-            paned.set_end_child(Some(&padded(&second)));
-            paned.set_position(300);
-            let (label_box, label) = self.tab_label_widget(number);
-            self.notebook.insert_page(
-                &paned.clone().upcast::<gtk4::Widget>(),
-                Some(&label_box),
-                Some(idx as u32),
-            );
-            self.notebook.set_current_page(Some(idx as u32));
-            if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
-                tab.second = Some(second.clone());
-                tab.split = Some(orientation);
-                tab.paned = Some(paned);
-                tab.label = label;
-                tab.label_box = label_box;
+            Some(paned) => {
+                // Nest a new split inside the focused leaf.
+                if leaf_depth(&box_widget) >= MAX_PANE_DEPTH
+                    || self.tabs.borrow()[idx].leaves.len() >= MAX_PANES_PER_TAB
+                {
+                    return;
+                }
+                let (new_leaf, new_box) = self.make_leaf();
+                let new_paned = gtk4::Paned::new(orientation);
+                new_paned.set_hexpand(true);
+                new_paned.set_vexpand(true);
+                let is_start = paned.start_child().as_ref() == Some(&box_widget);
+                set_paned_child(&paned, is_start, None);
+                new_paned.set_start_child(Some(&box_widget));
+                new_paned.set_end_child(Some(&new_box.upcast::<gtk4::Widget>()));
+                new_paned.set_position(300);
+                set_paned_child(
+                    &paned,
+                    is_start,
+                    Some(&new_paned.clone().upcast::<gtk4::Widget>()),
+                );
+                if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
+                    // Root is unchanged: the new paned is nested inside
+                    // the existing parent paned, which may itself be root.
+                    tab.leaves.push(new_leaf.clone_leaf());
+                }
+                new_leaf.term.start();
+                focus_deferred(&focused);
             }
-            second.start();
-            focus_deferred(&primary);
+            None => {
+                // Root leaf: wrap the whole page in a paned.
+                if self.tabs.borrow()[idx].leaves.len() >= MAX_PANES_PER_TAB {
+                    return;
+                }
+                let tab_number = self.tabs.borrow()[idx].number;
+                self.notebook.remove_page(Some(idx as u32));
+                detach_widget(&box_widget);
+                let (new_leaf, new_box) = self.make_leaf();
+                let paned = gtk4::Paned::new(orientation);
+                paned.set_hexpand(true);
+                paned.set_vexpand(true);
+                paned.set_start_child(Some(&box_widget));
+                paned.set_end_child(Some(&new_box.upcast::<gtk4::Widget>()));
+                paned.set_position(300);
+                let (label_box, label) = self.tab_label_widget(tab_number);
+                self.notebook.insert_page(
+                    &paned.clone().upcast::<gtk4::Widget>(),
+                    Some(&label_box),
+                    Some(idx as u32),
+                );
+                self.notebook.set_current_page(Some(idx as u32));
+                if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
+                    tab.root = paned.upcast::<gtk4::Widget>();
+                    tab.label = label;
+                    tab.label_box = label_box;
+                    tab.leaves.push(new_leaf.clone_leaf());
+                }
+                new_leaf.term.start();
+                focus_deferred(&focused);
+            }
+        }
+        self.save_workspace();
+    }
+
+    /// Collapse `paned` keeping `keep_box`; terminate the sibling subtree.
+    fn collapse_paned(&self, idx: usize, paned: &gtk4::Paned, keep_box: &gtk4::Widget) {
+        let sibling = other_child(paned, keep_box);
+        set_paned_child(paned, paned.start_child().as_ref() == Some(keep_box), None);
+        let grandparent = paned.parent();
+        let mut doomed: Vec<TerminalWidget> = Vec::new();
+        if let Some(sib) = &sibling {
+            doomed = collect_terminals(sib);
+        }
+        match grandparent
+            .clone()
+            .and_then(|w| w.downcast::<gtk4::Paned>().ok())
+        {
+            Some(gp) => {
+                let is_start =
+                    gp.start_child().as_ref() == Some(&paned.clone().upcast::<gtk4::Widget>());
+                set_paned_child(&gp, is_start, Some(keep_box));
+            }
+            None => {
+                // Paned was the page root: swap the page to keep_box.
+                let (label_box, label) = {
+                    let tabs = self.tabs.borrow();
+                    (tabs[idx].label_box.clone(), tabs[idx].label.clone())
+                };
+                self.notebook.remove_page(Some(idx as u32));
+                detach_widget(keep_box);
+                self.notebook
+                    .insert_page(keep_box, Some(&label_box), Some(idx as u32));
+                self.notebook.set_current_page(Some(idx as u32));
+                if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
+                    tab.root = keep_box.clone();
+                    tab.label = label;
+                    tab.label_box = label_box;
+                }
+            }
+        }
+        for t in &doomed {
+            t.terminate();
+        }
+        if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
+            tab.leaves.retain(|l| !doomed.iter().any(|t| t == &l.term));
+            let _ = keep_box;
+        }
+        if let Some(first) = collect_terminals(keep_box).into_iter().next() {
+            focus_deferred(&first);
+        }
+        self.save_workspace();
+    }
+
+    /// Close the focused pane (promoting its sibling subtree), or the
+    /// whole tab if it is the only pane.
+    fn close_pane(&self) {
+        let idx = self.current_index();
+        let Some(focused) = self.focused_terminal() else {
+            return;
+        };
+        let Some(box_widget) = focused.parent() else {
+            return;
+        };
+        let paned = box_widget
+            .parent()
+            .and_then(|w| w.downcast::<gtk4::Paned>().ok());
+        let Some(paned) = paned else {
+            self.close_current_tab();
+            return;
+        };
+        let Some(sibling) = other_child(&paned, &box_widget) else {
+            self.close_current_tab();
+            return;
+        };
+        focused.terminate();
+        if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
+            tab.leaves.retain(|l| l.term != focused);
+        }
+        set_paned_child(
+            &paned,
+            paned.start_child().as_ref() == Some(&box_widget),
+            None,
+        );
+        // Detach the sibling before reparenting it into the grandparent
+        // (GTK asserts when adopting a still-parented widget).
+        detach_widget(&sibling);
+        let grandparent = paned.parent();
+        match grandparent.and_then(|w| w.downcast::<gtk4::Paned>().ok()) {
+            Some(gp) => {
+                let is_start =
+                    gp.start_child().as_ref() == Some(&paned.clone().upcast::<gtk4::Widget>());
+                set_paned_child(&gp, is_start, Some(&sibling));
+            }
+            None => {
+                let (label_box, _label) = {
+                    let tabs = self.tabs.borrow();
+                    (tabs[idx].label_box.clone(), tabs[idx].label.clone())
+                };
+                self.notebook.remove_page(Some(idx as u32));
+                detach_widget(&sibling);
+                self.notebook
+                    .insert_page(&sibling, Some(&label_box), Some(idx as u32));
+                self.notebook.set_current_page(Some(idx as u32));
+                if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
+                    tab.root = sibling.clone();
+                }
+            }
+        }
+        if let Some(first) = collect_terminals(&sibling).into_iter().next() {
+            focus_deferred(&first);
         }
         self.save_workspace();
     }
@@ -281,11 +594,20 @@ impl Workspace {
     /// Refresh tab labels from each pane's foreground process / OSC title.
     fn refresh_tab_titles(&self) {
         for tab in self.tabs.borrow().iter() {
-            let term = match &tab.second {
-                Some(second) if second.has_focus() => second,
-                _ => &tab.primary,
+            for leaf in &tab.leaves {
+                leaf.term.imp().sync_scrollbar();
+            }
+            let Some(first) = tab.leaves.first() else {
+                continue;
             };
+            let focused = self.focused_terminal();
+            let term = tab
+                .leaves
+                .iter()
+                .find(|l| focused.as_ref() == Some(&l.term))
+                .unwrap_or(first);
             let text = term
+                .term
                 .imp()
                 .tab_title_text()
                 .unwrap_or_else(|| format!("Shell {}", tab.number));
@@ -317,37 +639,49 @@ impl Workspace {
         }
     }
 
-    /// Ctrl+Arrow pane navigation within the current tab's split.
-    /// Returns true when focus actually moved (else keys fall through
-    /// to the terminal, e.g. Ctrl+Left word movement in the shell).
+    /// Ctrl+Arrow pane navigation: climb from the focused pane to the
+    /// nearest ancestor paned oriented along the arrow axis and jump to
+    /// the sibling subtree's edge leaf. Falls through (returns false)
+    /// at edges/without splits so shell word-keys keep working.
     fn focus_pane(&self, key: gtk4::gdk::Key) -> bool {
         use gtk4::gdk::Key;
-        let idx = self.current_index();
-        let (primary, second, split) = {
-            let tabs = self.tabs.borrow();
-            let Some(tab) = tabs.get(idx) else {
+        let Some(focused) = self.focused_terminal() else {
+            return false;
+        };
+        let (horizontal_dir, forward) = match key {
+            Key::Left => (true, false),
+            Key::Right => (true, true),
+            Key::Up => (false, false),
+            Key::Down => (false, true),
+            _ => return false,
+        };
+        let mut cur = focused.clone().upcast::<gtk4::Widget>();
+        loop {
+            let Some(parent) = cur.parent() else {
                 return false;
             };
-            (tab.primary.clone(), tab.second.clone(), tab.split)
-        };
-        let Some(second) = second else { return false };
-        let focused = self.focused_terminal();
-        let in_second = focused.as_ref() == Some(&second);
-        let horiz = split == Some(gtk4::Orientation::Horizontal);
-        let vert = split == Some(gtk4::Orientation::Vertical);
-        let target = match (key, horiz, vert, in_second) {
-            (Key::Left, true, _, true) => Some(&primary),
-            (Key::Right, true, _, false) => Some(&second),
-            (Key::Up, _, true, true) => Some(&primary),
-            (Key::Down, _, true, false) => Some(&second),
-            _ => None,
-        };
-        match target {
-            Some(t) => {
-                t.grab_focus();
-                true
+            if let Ok(paned) = parent.clone().downcast::<gtk4::Paned>() {
+                let axis_ok = (horizontal_dir
+                    && paned.orientation() == gtk4::Orientation::Horizontal)
+                    || (!horizontal_dir && paned.orientation() == gtk4::Orientation::Vertical);
+                if axis_ok {
+                    let in_start = paned.start_child().as_ref() == Some(&cur);
+                    if (forward && in_start) || (!forward && !in_start) {
+                        let sibling = if in_start {
+                            paned.end_child()
+                        } else {
+                            paned.start_child()
+                        };
+                        if let Some(sib) = sibling {
+                            if let Some(target) = edge_terminal(&sib, !forward) {
+                                focus_deferred(&target);
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
-            None => false,
+            cur = parent;
         }
     }
 
@@ -363,7 +697,8 @@ impl Workspace {
         self.tabs
             .borrow()
             .get(self.current_index())
-            .map(|t| t.primary.clone())
+            .and_then(|t| t.leaves.first())
+            .map(|l| l.term.clone())
     }
 
     fn show_search(&self, show: bool) {
@@ -401,30 +736,27 @@ impl Workspace {
         };
         let mut content = String::new();
         for (i, tab) in self.tabs.borrow().iter().enumerate() {
-            let split = match tab.split {
-                None => "none",
-                Some(gtk4::Orientation::Horizontal) => "horizontal",
-                Some(gtk4::Orientation::Vertical) => "vertical",
-                _ => "none",
-            };
-            content.push_str(&format!("tab{i}={split}\n"));
+            content.push_str(&format!("tab{i}={}\n", serialize_pane(&tab.root)));
         }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
+        }
+        if terminal_widget::debug_enabled() {
+            eprintln!("[pibble] save workspace:\n{content}");
         }
         if let Err(e) = std::fs::write(&path, content) {
             eprintln!("[pibble] failed to save workspace: {e}");
         }
     }
 
-    fn load_workspace_splits() -> Vec<Option<gtk4::Orientation>> {
+    fn load_workspace_exprs() -> Vec<String> {
         let Some(path) = Config::workspace_path() else {
-            return vec![None];
+            return vec!["L".to_string()];
         };
         let Ok(text) = std::fs::read_to_string(&path) else {
-            return vec![None];
+            return vec!["L".to_string()];
         };
-        let mut tabs: Vec<(usize, Option<gtk4::Orientation>)> = Vec::new();
+        let mut tabs: Vec<(usize, String)> = Vec::new();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -436,25 +768,26 @@ impl Workspace {
             else {
                 continue;
             };
-            let split = match value.trim() {
-                "horizontal" => Some(gtk4::Orientation::Horizontal),
-                "vertical" => Some(gtk4::Orientation::Vertical),
-                _ => None,
+            // Legacy values (pre-nesting format) map to equivalent trees.
+            let expr = match value.trim() {
+                "none" => "L".to_string(),
+                "horizontal" => "H(L,L)".to_string(),
+                "vertical" => "V(L,L)".to_string(),
+                other => other.to_string(),
             };
-            tabs.push((idx, split));
+            tabs.push((idx, expr));
         }
         if tabs.is_empty() {
-            return vec![None];
+            return vec!["L".to_string()];
         }
         tabs.sort_by_key(|(i, _)| *i);
-        tabs.into_iter().map(|(_, s)| s).collect()
+        tabs.into_iter().map(|(_, e)| e).collect()
     }
 
     fn terminate_all(&self) {
         for tab in self.tabs.borrow().iter() {
-            tab.primary.terminate();
-            if let Some(second) = &tab.second {
-                second.terminate();
+            for leaf in &tab.leaves {
+                leaf.term.terminate();
             }
         }
     }
@@ -540,6 +873,7 @@ fn build_window(app: &gtk4::Application, config: &Config) {
         "Previous Command (Alt+Up)",
         "Next Command (Alt+Down)",
         "Copy Selection (Ctrl+Shift+C)",
+        "Close Pane (Ctrl+Alt+W)",
     ] {
         let row = gtk4::ListBoxRow::new();
         row.set_child(Some(&gtk4::Label::new(Some(label))));
@@ -557,7 +891,7 @@ fn build_window(app: &gtk4::Application, config: &Config) {
         search_entry: search_entry.clone(),
         palette: palette.clone(),
         palette_list: list.clone(),
-        palette_actions: RefCell::new((0..8).map(PaletteAction::Builtin).collect()),
+        palette_actions: RefCell::new((0..9).map(PaletteAction::Builtin).collect()),
         lua: RefCell::new(None),
         self_ref: RefCell::new(None),
     });
@@ -637,6 +971,7 @@ fn build_window(app: &gtk4::Application, config: &Config) {
                     st.goto_command(false);
                 }
                 Some(PaletteAction::Builtin(7)) => st.copy_focused(),
+                Some(PaletteAction::Builtin(8)) => st.close_pane(),
                 Some(PaletteAction::Lua(name)) => {
                     if let Some(lua) = st.lua.borrow().as_ref() {
                         if let Err(e) = lua.call(&name) {
@@ -735,6 +1070,10 @@ fn build_window(app: &gtk4::Application, config: &Config) {
                     st.notebook.set_current_page(Some(next as u32));
                     true
                 }
+                (true, false, true, Key::w) | (true, false, true, Key::W) => {
+                    st.close_pane();
+                    true
+                }
                 (true, false, false, Key::Left) => st.focus_pane(Key::Left),
                 (true, false, false, Key::Right) => st.focus_pane(Key::Right),
                 (true, false, false, Key::Up) => st.focus_pane(Key::Up),
@@ -767,8 +1106,8 @@ fn build_window(app: &gtk4::Application, config: &Config) {
     window.present();
 
     // Restore workspace layout (tabs/splits), at least one tab.
-    for split in Workspace::load_workspace_splits() {
-        state.new_tab(split);
+    for expr in Workspace::load_workspace_exprs() {
+        state.new_tab_expr(&expr);
     }
     if state.tabs.borrow().is_empty() {
         state.new_tab(None);
