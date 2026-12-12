@@ -130,7 +130,7 @@ fn assert_invariants(e: &dyn TerminalEngine, ctx: &str) {
 fn fuzz_pibble_engine_invariants() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for iter in 0..200 {
-        let cols = 5 + rng.below(40) as u16;
+        let cols = 1 + rng.below(40) as u16;
         let rows = 3 + rng.below(12) as u16;
         let mut e = new_pibble_engine(cols, rows, 200);
         // Feed in odd-sized chunks (split escape sequences across feeds).
@@ -142,7 +142,7 @@ fn fuzz_pibble_engine_invariants() {
             let _ = e.feed(&stream[pos..end]);
             pos = end;
             if rng.below(16) == 0 {
-                e.resize((3 + rng.below(50)) as u16, (2 + rng.below(15)) as u16);
+                e.resize((1 + rng.below(50)) as u16, (2 + rng.below(15)) as u16);
             }
         }
         assert_invariants(e.as_mut(), &format!("iter {iter}"));

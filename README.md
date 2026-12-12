@@ -4,11 +4,11 @@ An accessibility-first terminal emulator for Linux. Rust + GTK 4 +
 `alacritty_terminal`, with the logical terminal state kept independent of
 rendering and of the PTY transport.
 
-**Status: Phase 1 foundation.** A single graphical terminal window with a
-real interactive shell, scrollback, selection/clipboard, resize, and an
-AT-SPI accessible-text interface. No multiplexing, scripting, or remote
-sessions yet — see `docs/phase-1.md` for what works and what does not, and
-`docs/implementation-status.md` for the overall status.
+**Status: Phases 1–5 implemented (v1).** Pibble-owned terminal engine
+(no Alacritty), tabs/splits, OSC 8/52/133 protocols, kitty keyboard
+subset, Lua actions, SSH transport, workspace persistence, and an
+AT-SPI accessible-text interface. See `docs/roadmap.md` for the phase
+plan and `docs/implementation-status.md` for status/limitations.
 
 ## Build and run
 
@@ -36,8 +36,11 @@ cargo build --release && ./target/release/pibble
 - Mouse wheel or Page Up/Page Down scrolls through scrollback.
 - Close the window (or Alt+F4) to terminate the shell cleanly.
 
-Configuration is minimal for now: `~/.config/pibble/config.toml` may set
-`font`, `shell`, `columns`, `rows`, `scrollback` (see `src/config/mod.rs`).
+Configuration: `~/.config/pibble/config.toml` may set `font`, `shell`,
+`columns`, `rows`, `scrollback`, `ssh`, `clipboard_from_apps`, and
+`lua_actions` (see `src/config/mod.rs`). Shortcuts: Ctrl+Shift+T/W tabs,
+Ctrl+Shift+S/H splits, Ctrl+Shift+F search, Ctrl+Shift+P palette,
+Alt+Up/Down command navigation, Ctrl+Shift+C/V copy/paste.
 
 Set `PIBBLE_DEBUG=1` for key/input diagnostics on stderr.
 
@@ -51,5 +54,6 @@ Set `PIBBLE_DEBUG=1` for key/input diagnostics on stderr.
 | `src/accessibility/` | Pure text/offset helpers for `GtkAccessibleText` |
 | `src/app/` | GTK application, terminal widget, key translation |
 | `src/config/` | Minimal config loading |
+| `src/terminal/pibble_engine.rs` | **Pibble-owned terminal engine** |
 | `spikes/` | Phase 0 validation experiments (retained, not shipped) |
 | `docs/` | Architecture proposal, validation records, Phase 1 status |

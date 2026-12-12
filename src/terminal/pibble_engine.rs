@@ -529,6 +529,9 @@ impl PibbleEngine {
     }
 
     fn place_char(&mut self, c: char, width: usize) {
+        // Degenerate widths: a wide char in a 1-column terminal occupies
+        // the single cell as a normal-width glyph (avoid OOB spacer).
+        let width = if width > self.cols { 1 } else { width };
         if self.pending_wrap && self.autowrap {
             self.wrap_to_next_line();
         }
@@ -777,6 +780,9 @@ impl PibbleEngine {
     }
 
     fn line_char_len(&self, abs: usize) -> usize {
+        if abs >= self.total_lines() {
+            return 0;
+        }
         let mut last_non_space: Option<usize> = None;
         let mut count = 0usize;
         for cell in &self.buf().lines[abs].cells {
@@ -792,6 +798,9 @@ impl PibbleEngine {
     }
 
     fn line_text(&self, abs: usize) -> String {
+        if abs >= self.total_lines() {
+            return String::new();
+        }
         let mut s = String::new();
         let mut chars = 0usize;
         let limit = self.line_char_len(abs);
@@ -1038,7 +1047,8 @@ fn reflow(
         let mut seg_widths: Vec<usize> = Vec::new();
         let mut current: Vec<Cell> = Vec::new();
         let mut cur_w = 0usize;
-        for cell in logical.iter() {
+        let mut cells_iter = logical.iter().peekable();
+        while let Some(cell) = cells_iter.next() {
             let w = cell_width(cell);
             if w > 0 && cur_w + w > new_cols {
                 // Doesn't fit: pad and break before this cell.
@@ -1052,6 +1062,14 @@ fn reflow(
             current.push(cell.clone());
             cur_w += w;
             if cur_w >= new_cols {
+                // A wide char exactly filling the segment travels with
+                // its spacer cell — never strand the spacer at col 0 of
+                // the next segment.
+                if let Some(next) = cells_iter.peek() {
+                    if next.spacer {
+                        current.push(cells_iter.next().unwrap().clone());
+                    }
+                }
                 segments.push(std::mem::take(&mut current));
                 seg_widths.push(cur_w);
                 cur_w = 0;

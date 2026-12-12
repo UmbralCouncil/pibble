@@ -444,15 +444,10 @@ fn build_window(app: &gtk4::Application, config: &Config) {
     }
     {
         let st = Rc::clone(&state);
-        let shown = Rc::new(std::cell::Cell::new(false));
         search_btn.connect_clicked(move |_| {
-            let next = !shown.get();
-            shown.set(next);
+            let next = !st.search_bar.is_visible();
             st.show_search(next);
         });
-        // Keep the toggle state in sync when hidden via shortcut/Escape:
-        // (show_search is also called from the key handler; the button
-        // simply toggles its own flag and re-shows when out of sync.)
     }
     {
         let st = Rc::clone(&state);

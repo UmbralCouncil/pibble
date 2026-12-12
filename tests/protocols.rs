@@ -175,3 +175,23 @@ fn osc52_load_event_carries_formatter() {
         assert!(reply.contains("aGVsbG8="), "{reply:?}");
     }
 }
+
+#[test]
+fn narrow_terminal_wide_char_no_panic() {
+    // Audit regression: a wide char in a 1-column terminal must not
+    // index out of bounds writing its spacer cell.
+    let mut e = new_pibble_engine(1, 3, 10);
+    let _ = e.feed("界a界".as_bytes());
+    let _ = e.snapshot(0);
+    assert!(!e.all_text().is_empty());
+    let mut e2 = new_pibble_engine(2, 3, 10);
+    let _ = e2.feed("ab界cd".as_bytes());
+    assert!(e2.all_text().contains("界"));
+}
+
+#[test]
+fn projection_oob_guards() {
+    let e = new_pibble_engine(10, 2, 10);
+    assert_eq!(e.line_char_len(9999), 0);
+    assert_eq!(e.line_text(9999), "");
+}

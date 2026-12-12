@@ -41,7 +41,7 @@ pub fn group_runs(row: &[CellSnap]) -> Vec<Run> {
         if cell.wide_spacer {
             continue;
         }
-        if cell.text != " " || cell.bg != DEFAULT_BG {
+        if cell.text != " " || cell.bg != DEFAULT_BG || cell.hyperlink.is_some() {
             last = i + 1;
         }
     }
@@ -283,6 +283,16 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].text, "ab");
         assert_eq!(runs[0].cell_count, 2);
+    }
+
+    #[test]
+    fn hyperlink_trailing_space_is_kept() {
+        let mut sp = cell(" ", 1);
+        sp.hyperlink = Some("https://example.com".to_string());
+        let row = vec![cell("a", 0), sp];
+        let runs = group_runs(&row);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].hyperlink.as_deref(), Some("https://example.com"));
     }
 
     #[test]

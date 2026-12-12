@@ -562,6 +562,26 @@ pub mod imp {
                     self.obj().has_focus()
                 );
             }
+            let action = translate(key, modifiers);
+            // Terminal-level clipboard shortcuts take precedence over
+            // kitty encoding (an app requesting disambiguation must not
+            // be able to shadow Ctrl+Shift+C/V copy/paste).
+            match &action {
+                Some(KeyAction::CopySelection) => {
+                    self.copy_selection();
+                    return true;
+                }
+                Some(KeyAction::PasteClipboard) => {
+                    self.paste_clipboard();
+                    return true;
+                }
+                Some(KeyAction::ScrollLines(delta)) => {
+                    let d = *delta;
+                    self.scroll_lines(d);
+                    return true;
+                }
+                _ => {}
+            }
             // Kitty keyboard protocol: when the application requested
             // disambiguation (flag 1) or report-all-keys (flag 8), encode
             // ambiguous keys as CSI u instead of legacy bytes.
@@ -572,7 +592,7 @@ pub mod imp {
                     return true;
                 }
             }
-            let Some(action) = translate(key, modifiers) else {
+            let Some(action) = action else {
                 return false;
             };
             match action {
