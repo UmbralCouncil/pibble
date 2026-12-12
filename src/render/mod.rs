@@ -128,6 +128,9 @@ impl LayoutCache {
     pub fn len(&self) -> usize {
         self.map.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
     pub fn clear(&mut self) {
         self.map.clear();
     }
@@ -137,7 +140,7 @@ impl LayoutCache {
         desc: &pango::FontDescription,
         text: &str,
     ) -> pango::Layout {
-        let key = format!("{}|{text}", desc.to_string());
+        let key = format!("{desc}|{text}");
         if let Some(layout) = self.map.get(&key) {
             return layout.clone();
         }

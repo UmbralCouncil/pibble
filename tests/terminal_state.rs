@@ -183,3 +183,118 @@ fn engine_trait_object_path_works() {
     assert!(engine.all_text().contains("hello"));
     assert_eq!(engine.caret_offset(), 5);
 }
+
+// ---- Phase 1.1 correctness ----
+
+#[test]
+fn split_feed_multibyte_sequence() {
+    let mut t = TerminalState::new(10, 2, 10);
+    t.feed(b"caf\xc3"); // first half of é
+    t.feed(b"\xa9!");
+    assert!(t.all_text().starts_with("café!"), "{:?}", t.all_text());
+    assert_eq!(t.caret_offset(), 5);
+}
+
+#[test]
+fn truncated_utf8_at_end_is_held_not_replaced() {
+    // Current engine behaviour: an incomplete trailing sequence is pending,
+    // not yet rendered as U+FFFD. A later feed completes or replaces it.
+    let mut t = TerminalState::new(10, 2, 10);
+    t.feed(b"A\xc3");
+    assert_eq!(t.all_text().trim_end(), "A");
+    assert_eq!(t.caret_offset(), 1);
+    t.feed(b"\xa9");
+    assert!(t.all_text().starts_with("Aé"), "{:?}", t.all_text());
+}
+
+#[test]
+fn zwj_sequence_current_behaviour_documented() {
+    // Known limitation (assessment §4): ZWJ emoji are stored as two wide
+    // cells with the ZWJ in the first cell's zero-width list; the text
+    // projection preserves the scalar sequence; cursor advances 4 columns.
+    let mut t = TerminalState::new(10, 2, 10);
+    t.feed("👩\u{200d}💻".as_bytes());
+    assert!(t.all_text().contains("👩\u{200d}💻"), "{:?}", t.all_text());
+    assert_eq!(t.cursor_abs().1, 4);
+    assert_eq!(t.all_text().trim_end().chars().count(), 3);
+}
+
+#[test]
+fn wide_char_at_last_column_wraps() {
+    let mut t = TerminalState::new(4, 3, 10);
+    t.feed("abc界".as_bytes());
+    assert!(t.all_text().starts_with("abc\n界"), "{:?}", t.all_text());
+    assert_eq!(t.cursor_abs(), (1, 2));
+}
+
+#[test]
+fn alt_screen_preserves_history_and_main() {
+    let mut t = TerminalState::new(8, 2, 100);
+    t.feed(b"l1\r\nl2\r\nl3\r\nl4");
+    assert_eq!(t.history_size(), 2);
+    t.feed(b"\x1b[?1049hALT1\r\nALT2");
+    // In alt screen the inactive (main) grid — and its history — is parked.
+    assert_eq!(t.history_size(), 0);
+    assert!(t.all_text().contains("ALT2"));
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.history_size(), 2);
+    assert_eq!(t.all_text().trim_end(), "l1\nl2\nl3\nl4");
+}
+
+#[test]
+fn resize_mid_output_caret_stays_consistent() {
+    let mut t = TerminalState::new(20, 3, 100);
+    t.feed(b"hello world this is");
+    assert_eq!(t.caret_offset(), 19);
+    t.resize(10, 3); // reflows the 19-char line onto two rows
+    let text = t.all_text();
+    assert_eq!(text.trim_end(), "hello worl\nd this is");
+    // Caret offset must still address the cursor in the new projection:
+    // everything before it is exactly the fed content.
+    let caret = t.caret_offset() as usize;
+    let upto: String = text.chars().take(caret).collect();
+    assert_eq!(upto, "hello worl\nd this is");
+}
+
+#[test]
+fn wrapped_line_selection_offsets() {
+    let mut t = TerminalState::new(5, 3, 10);
+    t.feed(b"abcdefghij");
+    let all = t.all_text();
+    assert_eq!(all.trim_end(), "abcde\nfghij");
+    assert_eq!(t.char_offset(1, 0), 6);
+    let slice = pibble::accessibility::slice_chars(&all, 3, 8);
+    assert_eq!(slice, "de\nfg");
+}
+
+#[test]
+fn historical_selection_offsets() {
+    let mut t = TerminalState::new(8, 2, 100);
+    for i in 0..10 {
+        t.feed(format!("r{i}\r\n").as_bytes());
+    }
+    let all = t.all_text();
+    // Line 0 ("r0") is in scrollback by now; offsets must still map.
+    let off0 = t.char_offset(0, 0);
+    assert_eq!(
+        pibble::accessibility::slice_chars(&all, off0 as u32, off0 as u32 + 2),
+        "r0"
+    );
+    let off5 = t.char_offset(5, 0);
+    assert_eq!(
+        pibble::accessibility::slice_chars(&all, off5 as u32, off5 as u32 + 2),
+        "r5"
+    );
+}
+
+#[test]
+fn caret_unaffected_by_viewport_scroll() {
+    let mut t = TerminalState::new(8, 2, 100);
+    for i in 0..10 {
+        t.feed(format!("r{i}\r\n").as_bytes());
+    }
+    let before = t.caret_offset();
+    let _snap = t.snapshot(3);
+    assert_eq!(t.caret_offset(), before);
+    assert!(t.snapshot(3).scroll_offset == 3.min(t.history_size()));
+}

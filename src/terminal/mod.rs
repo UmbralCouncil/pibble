@@ -16,6 +16,7 @@ use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{test::TermSize, ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb as TermRgb, StdSyncHandler};
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 /// An sRGB color resolved to concrete bytes (theme/indexed colors resolved).
@@ -346,6 +347,16 @@ pub struct TerminalState {
     term: Term<CollectingListener>,
     processor: Processor<StdSyncHandler>,
     listener_events: Arc<Mutex<Vec<EngineEvent>>>,
+    /// Bumped on every feed/resize; invalidates `line_len_cache`.
+    generation: u64,
+    /// Per-absolute-line trimmed char lengths for the current generation.
+    /// `snapshot()` needs the char offset of the first viewport line, which
+    /// otherwise rescans every history line on every frame (measured
+    /// ~167 ms per snapshot at 20k lines in a debug build, Phase 1.1 bench).
+    /// A feed invalidates conservatively (the parser may touch any line);
+    /// repeated snapshots without intervening output (scroll, repaint,
+    /// resize-driven redraws) hit the cache.
+    line_len_cache: RefCell<Option<(u64, Vec<usize>)>>,
 }
 
 impl TerminalState {
@@ -367,6 +378,8 @@ impl TerminalState {
             term,
             processor: Processor::new(),
             listener_events,
+            generation: 0,
+            line_len_cache: RefCell::new(None),
         }
     }
 
@@ -375,6 +388,7 @@ impl TerminalState {
     /// events emitted while processing (device replies to write back to
     /// the PTY, title/clipboard/bell notifications) in order.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent> {
+        self.generation = self.generation.wrapping_add(1);
         self.processor.advance(&mut self.term, bytes);
         std::mem::take(&mut *self.listener_events.lock().unwrap())
     }
@@ -383,6 +397,7 @@ impl TerminalState {
         if cols == 0 || rows == 0 {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
         self.term
             .resize(TermSize::new(cols as usize, rows as usize));
     }
@@ -490,7 +505,7 @@ impl TerminalState {
         for line in 0..self.total_lines() {
             n += self.line_char_len(line) + 1;
         }
-        n.saturating_sub(1).max(0)
+        n.saturating_sub(1)
     }
 
     /// Character offset (in `all_text` coordinates) of the start of the cell
@@ -566,6 +581,23 @@ impl TerminalState {
         self.cursor_offset() as u32
     }
 
+    /// Trimmed char lengths of every absolute line, cached per generation.
+    fn line_lengths(&self) -> Vec<usize> {
+        {
+            let cache = self.line_len_cache.borrow();
+            if let Some((gen, lengths)) = cache.as_ref() {
+                if *gen == self.generation && lengths.len() == self.total_lines() {
+                    return lengths.clone();
+                }
+            }
+        }
+        let lengths: Vec<usize> = (0..self.total_lines())
+            .map(|line| self.line_char_len(line))
+            .collect();
+        *self.line_len_cache.borrow_mut() = Some((self.generation, lengths.clone()));
+        lengths
+    }
+
     /// Snapshot of the viewport. `scroll_offset` lines up from the bottom
     /// (0 = live). Clamped to available history.
     pub fn snapshot(&self, scroll_offset: usize) -> Snapshot {
@@ -576,16 +608,15 @@ impl TerminalState {
         let scroll = scroll_offset.min(history);
         let top = total - rows - scroll;
 
-        // Character offset of the first viewport line.
-        let mut line_offset = 0usize;
-        for line in 0..top {
-            line_offset += self.line_char_len(line) + 1;
-        }
+        // Character offset of the first viewport line (cached line lengths;
+        // see `line_len_cache`).
+        let lengths = self.line_lengths();
+        let mut line_offset: usize = lengths[..top].iter().map(|len| len + 1).sum();
 
         let mut lines = Vec::with_capacity(rows);
         for r in 0..rows {
             let abs = top + r;
-            let limit = self.line_char_len(abs);
+            let limit = lengths[abs];
             let mut chars = 0usize;
             let mut row_cells = Vec::with_capacity(cols);
             for col in 0..cols {
