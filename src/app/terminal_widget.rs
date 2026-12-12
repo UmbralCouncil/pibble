@@ -7,7 +7,8 @@
 //! `terminal`, process I/O in `pty`, painting in `render`.
 
 use crate::accessibility::{self, Granularity};
-use crate::app::keys::{translate, KeyAction};
+use crate::app::command_blocks::CommandBlocks;
+use crate::app::keys::{encode_kitty, translate, KeyAction};
 use crate::config::Config;
 use crate::pty::{Session, SessionEvent};
 use crate::render;
@@ -40,6 +41,7 @@ struct Inner {
     exited: bool,
     text_cache: Option<String>,
     layout_cache: render::LayoutCache,
+    command_blocks: CommandBlocks,
 }
 
 impl Inner {
@@ -193,6 +195,25 @@ pub mod imp {
             obj.queue_draw();
         }
 
+        /// OSC 8 hyperlink URI covering a text-projection char offset.
+        pub fn hyperlink_at_offset(&self, offset: usize) -> Option<String> {
+            let inner = self.inner.borrow();
+            let snap = inner.term.snapshot(inner.scroll_offset);
+            for row in &snap.lines {
+                for cell in row {
+                    if cell.wide_spacer {
+                        continue;
+                    }
+                    let start = cell.offset;
+                    let end = start + cell.text.chars().count();
+                    if offset >= start && offset < end {
+                        return cell.hyperlink.clone();
+                    }
+                }
+            }
+            None
+        }
+
         /// Apply Stage 1 engine-event policy (see `docs/engine-stage-1.md`):
         /// device replies go back to the PTY writer; title changes go to the
         /// window; bell/clipboard/other events are logged under
@@ -224,6 +245,41 @@ pub mod imp {
                             obj.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
                         {
                             window.set_title(Some("Pibble"));
+                        }
+                    }
+                    EngineEvent::SemanticMarker {
+                        kind,
+                        exit_code,
+                        offset,
+                    } => {
+                        self.inner
+                            .borrow_mut()
+                            .command_blocks
+                            .on_marker(kind, exit_code, offset);
+                    }
+                    EngineEvent::ClipboardStore { kind: _, text } => {
+                        if self.inner.borrow().config.clipboard_from_apps {
+                            if let Some(display) = gdk::Display::default() {
+                                display.clipboard().set_text(&text);
+                            }
+                        } else if debug_enabled() {
+                            eprintln!("[pibble] OSC 52 clipboard store denied by policy");
+                        }
+                    }
+                    EngineEvent::ClipboardLoad { kind: _, format } => {
+                        if self.inner.borrow().config.clipboard_from_apps {
+                            let imp_obj = self.obj().clone();
+                            glib::MainContext::default().spawn_local(async move {
+                                let clipboard = gdk::Display::default().map(|d| d.clipboard());
+                                if let Some(clipboard) = clipboard {
+                                    if let Ok(Some(text)) = clipboard.read_text_future().await {
+                                        let reply = format.call(&text);
+                                        imp_obj.imp().write_input(reply.as_bytes());
+                                    }
+                                }
+                            });
+                        } else if debug_enabled() {
+                            eprintln!("[pibble] OSC 52 clipboard load denied by policy");
                         }
                     }
                     EngineEvent::Bell => {
@@ -379,6 +435,16 @@ pub mod imp {
                     self.obj().has_focus()
                 );
             }
+            // Kitty keyboard protocol: when the application requested
+            // disambiguation (flag 1) or report-all-keys (flag 8), encode
+            // ambiguous keys as CSI u instead of legacy bytes.
+            let kitty_modes = self.inner.borrow().term.keyboard_modes();
+            if kitty_modes & 0b1001 != 0 {
+                if let Some(bytes) = encode_kitty(key, modifiers, kitty_modes) {
+                    self.write_input(&bytes);
+                    return true;
+                }
+            }
             let Some(action) = translate(key, modifiers) else {
                 return false;
             };
@@ -389,6 +455,24 @@ pub mod imp {
                 KeyAction::ScrollLines(d) => self.scroll_lines(d),
             }
             true
+        }
+    }
+
+    /// Open a hyperlink with xdg-open. Only http/https/file URIs without
+    /// whitespace or control characters are passed through — OSC 8 URLs are
+    /// untrusted input from applications.
+    fn open_hyperlink(url: &str) {
+        let ok_scheme =
+            url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://");
+        let clean = !url.chars().any(|c| c.is_whitespace() || c.is_control());
+        if ok_scheme && clean {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(url)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        } else if debug_enabled() {
+            eprintln!("[pibble] hyperlink open refused (scheme/characters): {url:?}");
         }
     }
 
@@ -418,6 +502,7 @@ pub mod imp {
                     exited: false,
                     text_cache: None,
                     layout_cache: render::LayoutCache::default(),
+                    command_blocks: CommandBlocks::new(),
                 }),
             }
         }
@@ -460,10 +545,20 @@ pub mod imp {
             clicks.set_button(1);
             {
                 let weak = obj.downgrade();
-                clicks.connect_pressed(move |_, n_press, x, y| {
+                clicks.connect_pressed(move |gesture, n_press, x, y| {
                     let Some(w) = weak.upgrade() else { return };
                     w.grab_focus();
                     let offset = w.imp().point_to_offset(x, y);
+                    // Ctrl+click opens OSC 8 hyperlinks (allowlisted schemes).
+                    if gesture.current_event().is_some_and(|ev| {
+                        ev.modifier_state()
+                            .contains(gdk::ModifierType::CONTROL_MASK)
+                    }) {
+                        if let Some(url) = w.imp().hyperlink_at_offset(offset) {
+                            open_hyperlink(&url);
+                            return;
+                        }
+                    }
                     let mut inner = w.imp().inner.borrow_mut();
                     inner.drag_anchor = Some(offset);
                     if n_press == 2 {

@@ -15,8 +15,8 @@
 //! only as `EngineEvent`s returned from `feed()`.
 
 use super::{
-    CellSnap, ClipboardFormatter, ClipboardKind, CursorPos, EngineEvent, Snapshot, TerminalEngine,
-    TextAreaSize, TextAreaSizeFormatter,
+    CellSnap, ClipboardFormatter, ClipboardKind, CursorPos, EngineEvent, SemanticKind, Snapshot,
+    TerminalEngine, TextAreaSize, TextAreaSizeFormatter,
 };
 use std::collections::{HashSet, VecDeque};
 use unicode_width::UnicodeWidthChar;
@@ -209,6 +209,7 @@ pub struct PibbleEngine {
     title: Option<String>,
     title_stack: Vec<Option<String>>,
     events: Vec<EngineEvent>,
+    osc_pending: Vec<u8>,
     processor: Processor<StdSyncHandler>,
     palette: std::collections::HashMap<usize, vte::ansi::Rgb>,
     keyboard_stack: Vec<u32>,
@@ -249,12 +250,68 @@ impl PibbleEngine {
             title: None,
             title_stack: Vec::new(),
             events: Vec::new(),
+            osc_pending: Vec::new(),
             processor: Processor::new(),
             palette: std::collections::HashMap::new(),
             keyboard_stack: Vec::new(),
             generation: 0,
             line_len_cache: std::cell::RefCell::new(None),
         }
+    }
+
+    fn advance_parser(&mut self, bytes: &[u8]) {
+        let mut processor = std::mem::replace(&mut self.processor, Processor::new());
+        processor.advance(self, bytes);
+        self.processor = processor;
+    }
+
+    /// Char offset of the cursor in *untrimmed* line coordinates.
+    /// Marker offsets must be stable when later output extends the line
+    /// (the trimmed projection would clamp trailing-space positions at
+    /// record time and shift as text arrives). Lines before the cursor
+    /// line contribute their trimmed length (they are finished lines);
+    /// the cursor line contributes its full cell count up to the cursor.
+    fn marker_char_offset(&self) -> usize {
+        let (abs_line, col) = self.cursor_abs();
+        let mut offset = 0usize;
+        for line in 0..abs_line.min(self.total_lines()) {
+            offset += self.line_char_len(line) + 1;
+        }
+        if abs_line < self.total_lines() {
+            for c in 0..col.min(self.cols) {
+                let cell = self.cell_at(abs_line, c);
+                if !cell.spacer {
+                    offset += Self::cell_text(cell).chars().count();
+                }
+            }
+        }
+        offset
+    }
+
+    fn record_semantic_marker(&mut self, osc: &[u8]) {
+        // osc = ESC ] 133 ; X [ ; params ] (BEL | ESC \)
+        let body_end = osc.iter().rposition(|&b| b == 0x07).unwrap_or(osc.len());
+        let body = &osc[3..body_end.min(osc.len())];
+        let text = String::from_utf8_lossy(body);
+        let mut parts = text.split(';');
+        let _code = parts.next();
+        let Some(kind_s) = parts.next() else { return };
+        let (kind, exit_code) = match kind_s {
+            "A" => (SemanticKind::PromptStart, None),
+            "B" => (SemanticKind::CommandStart, None),
+            "C" => (SemanticKind::OutputStart, None),
+            "D" => {
+                let code = parts.next().and_then(|p| p.trim().parse::<i32>().ok());
+                (SemanticKind::CommandFinished, code)
+            }
+            _ => return,
+        };
+        let offset = self.marker_char_offset();
+        self.events.push(EngineEvent::SemanticMarker {
+            kind,
+            exit_code,
+            offset,
+        });
     }
 
     fn buf(&self) -> &Buffer {
@@ -1665,9 +1722,50 @@ impl Handler for PibbleEngine {
 impl TerminalEngine for PibbleEngine {
     fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent> {
         self.generation = self.generation.wrapping_add(1);
-        let mut processor = std::mem::replace(&mut self.processor, Processor::new());
-        processor.advance(self, bytes);
-        self.processor = processor;
+        // OSC 133 interception: the vte Handler interface never sees OSC
+        // 133, so scan for it here at chunk boundaries. Segments between
+        // markers go through the parser normally; bytes after an
+        // unterminated `ESC ] 133` are held in `osc_pending` for the next
+        // feed. (A marker byte pattern inside another sequence's payload
+        // could false-positive; accepted for Phase 3, documented.)
+        let mut data = std::mem::take(&mut self.osc_pending);
+        data.extend_from_slice(bytes);
+        let mut pos = 0usize;
+        loop {
+            match find_osc133(&data[pos..]) {
+                Some(rel_start) => {
+                    let start = pos + rel_start;
+                    if start > pos {
+                        self.advance_parser(&data[pos..start]);
+                    }
+                    match find_osc_terminator(&data[start..]) {
+                        Some((_term_at, after)) => {
+                            self.record_semantic_marker(&data[start..start + after]);
+                            pos = start + after;
+                            if pos >= data.len() {
+                                break;
+                            }
+                        }
+                        None => {
+                            // Unterminated (split across feeds): hold it,
+                            // unless it grew absurdly large.
+                            if data.len() - start > 8192 {
+                                self.advance_parser(&data[start..]);
+                            } else {
+                                self.osc_pending = data[start..].to_vec();
+                            }
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    if pos < data.len() {
+                        self.advance_parser(&data[pos..]);
+                    }
+                    break;
+                }
+            }
+        }
         std::mem::take(&mut self.events)
     }
 
@@ -1736,6 +1834,7 @@ impl TerminalEngine for PibbleEngine {
                     italic: cell.italic || cell.bold,
                     underline: cell.underline,
                     wide_spacer: cell.spacer,
+                    hyperlink: cell.hyperlink.clone(),
                 });
                 chars += cell_chars;
             }
@@ -1831,4 +1930,26 @@ impl TerminalEngine for PibbleEngine {
     fn cursor_abs(&self) -> (usize, usize) {
         PibbleEngine::cursor_abs(self)
     }
+    fn keyboard_modes(&self) -> u32 {
+        self.keyboard_modes
+    }
+}
+
+/// Find the start of an `ESC ] 133 ;` sequence in `hay`.
+fn find_osc133(hay: &[u8]) -> Option<usize> {
+    hay.windows(6).position(|w| w == b"\x1b]133;")
+}
+
+/// Find OSC terminator (BEL or ST) in `osc` (starting at ESC); returns
+/// (terminator index, index just past the terminator).
+fn find_osc_terminator(osc: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..osc.len() {
+        if osc[i] == 0x07 {
+            return Some((i, i + 1));
+        }
+        if osc[i] == 0x1b && i + 1 < osc.len() && osc[i + 1] == b'\\' {
+            return Some((i, i + 2));
+        }
+    }
+    None
 }

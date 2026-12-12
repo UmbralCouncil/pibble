@@ -57,7 +57,7 @@ Exit gate: differential corpus parity on the MUST list (assessment §5),
 `vttest`/esctest smoke inside Pibble, soak (flood + resize storm) clean,
 app behaviour unchanged (existing engine-agnostic suites pass on both).
 
-## Phase 3 — Modern terminal protocols
+## Phase 3 — Modern terminal protocols (done 2026-12-12 — see `phase-3.md`; graphics rendering itself deferred)
 
 On top of the owned engine (protocol hooks belong in the engine; policy
 in the app):

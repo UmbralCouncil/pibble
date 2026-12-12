@@ -1,6 +1,7 @@
 //! GTK application lifecycle: one main window hosting one terminal widget.
 //! Multiplexing (tabs/panes) is a later milestone.
 
+pub mod command_blocks;
 pub mod keys;
 pub mod terminal_widget;
 

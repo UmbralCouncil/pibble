@@ -117,7 +117,7 @@ mod frames {
     use gtk4::prelude::*;
     use gtk4::subclass::prelude::*;
     use pibble::render::{self, LayoutCache};
-    use pibble::terminal::new_pibble_engine;
+    use pibble::terminal::{new_pibble_engine, TerminalEngine};
     use std::cell::{Cell, RefCell};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};

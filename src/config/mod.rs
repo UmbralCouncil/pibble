@@ -15,6 +15,9 @@ pub struct Config {
     pub rows: u16,
     pub scrollback: usize,
     pub shell: Option<String>,
+    /// Allow applications to read/write the clipboard via OSC 52.
+    /// Default false (deny); see docs/phase-3.md.
+    pub clipboard_from_apps: bool,
 }
 
 impl Default for Config {
@@ -25,6 +28,7 @@ impl Default for Config {
             rows: 24,
             scrollback: 20_000,
             shell: None,
+            clipboard_from_apps: false,
         }
     }
 }
@@ -80,6 +84,11 @@ impl Config {
                     Ok(v) => config.scrollback = v,
                     _ => eprintln!("pibble config: invalid scrollback: {value:?}"),
                 },
+                "clipboard_from_apps" => match value {
+                    "true" | "yes" | "1" => config.clipboard_from_apps = true,
+                    "false" | "no" | "0" => config.clipboard_from_apps = false,
+                    _ => eprintln!("pibble config: invalid clipboard_from_apps: {value:?}"),
+                },
                 other => eprintln!("pibble config: unknown key ignored: {other:?}"),
             }
         }
@@ -97,6 +106,14 @@ mod tests {
         assert_eq!(c.columns, 80);
         assert_eq!(c.rows, 24);
         assert_eq!(c.scrollback, 20_000);
+    }
+
+    #[test]
+    fn parses_clipboard_policy() {
+        assert!(Config::parse("clipboard_from_apps = true\n").clipboard_from_apps);
+        assert!(!Config::parse("clipboard_from_apps = false\n").clipboard_from_apps);
+        assert!(!Config::parse("clipboard_from_apps = bogus\n").clipboard_from_apps);
+        assert!(!Config::default().clipboard_from_apps);
     }
 
     #[test]

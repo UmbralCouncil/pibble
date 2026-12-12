@@ -124,6 +124,8 @@ pub struct CellSnap {
     pub italic: bool,
     pub underline: bool,
     pub wide_spacer: bool,
+    /// OSC 8 hyperlink URI covering this cell, if any.
+    pub hyperlink: Option<String>,
     /// Global character offset of this cell in [`TerminalEngine::all_text`]
     /// coordinates (for spacers: the offset of the preceding wide char + its
     /// char count; rendering/selection only use non-spacer cells).
@@ -249,6 +251,26 @@ pub enum EngineEvent {
     /// Child process exited (from engines that track it; ours does not
     /// currently emit this — the PTY waiter owns child lifecycle).
     ChildExit(Option<i32>),
+    /// OSC 133 semantic marker (shell integration). `offset` is the char
+    /// offset in the text projection at the moment the marker was parsed.
+    SemanticMarker {
+        kind: SemanticKind,
+        exit_code: Option<i32>,
+        offset: usize,
+    },
+}
+
+/// OSC 133 marker kinds (FinalTerm / iTerm2 shell integration spec).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticKind {
+    /// `A` — prompt start.
+    PromptStart,
+    /// `B` — prompt end / command input start.
+    CommandStart,
+    /// `C` — command output start.
+    OutputStart,
+    /// `D` — command finished (carries exit code when reported).
+    CommandFinished,
 }
 
 /// The engine contract the rest of Pibble depends on. Stage 1: only the
@@ -273,6 +295,10 @@ pub trait TerminalEngine {
     fn bracketed_paste(&self) -> bool;
     /// `(absolute_line, col)` of the cursor.
     fn cursor_abs(&self) -> (usize, usize);
+    /// Kitty keyboard protocol flags currently in effect (0 = none).
+    fn keyboard_modes(&self) -> u32 {
+        0
+    }
 }
 
 pub mod pibble_engine;

@@ -24,6 +24,7 @@ pub struct Run {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub hyperlink: Option<String>,
     /// Global char offsets covered by this run (selection highlight).
     pub start_offset: usize,
     pub end_offset: usize,
@@ -64,6 +65,7 @@ pub fn group_runs(row: &[CellSnap]) -> Vec<Run> {
                     && run.bold == cell.bold
                     && run.italic == cell.italic
                     && run.underline == cell.underline
+                    && run.hyperlink == cell.hyperlink
                     && run.end_offset == cell.offset =>
             {
                 run.text.push_str(&cell.text);
@@ -79,6 +81,7 @@ pub fn group_runs(row: &[CellSnap]) -> Vec<Run> {
                 bold: cell.bold,
                 italic: cell.italic,
                 underline: cell.underline,
+                hyperlink: cell.hyperlink.clone(),
                 start_offset: cell.offset,
                 end_offset: cell.offset + cell.text.chars().count(),
             }),
@@ -214,7 +217,7 @@ pub fn paint(
                     layout
                 }
             };
-            if run.underline {
+            if run.underline || run.hyperlink.is_some() {
                 let rect =
                     graphene::Rect::new(x as f32, (y + cell_h - 2.0) as f32, run_w as f32, 1.0);
                 gtk_snapshot.append_color(&rgba(run.fg), &rect);
@@ -265,6 +268,7 @@ mod tests {
             bold: false,
             italic: false,
             underline: false,
+            hyperlink: None,
             wide_spacer: false,
             offset,
         }

@@ -126,6 +126,60 @@ pub fn translate(key: Key, modifiers: ModifierType) -> Option<KeyAction> {
     None
 }
 
+/// Kitty keyboard protocol encoding (subset).
+///
+/// `modes` bit 0 = disambiguate (encode only ambiguous keys), bit 3 =
+/// report all keys as escapes. Modifier encoding: 1 + (shift=1 | alt=2 |
+/// ctrl=4 | meta=8). Returns `None` when the key should use legacy
+/// encoding. Printable keys with no modifiers stay plain text unless
+/// report-all is on.
+pub fn encode_kitty(key: Key, modifiers: ModifierType, modes: u32) -> Option<Vec<u8>> {
+    let shift = modifiers.intersects(ModifierType::SHIFT_MASK);
+    let alt = modifiers.intersects(ModifierType::ALT_MASK);
+    let ctrl = modifiers.intersects(ModifierType::CONTROL_MASK);
+    let report_all = modes & 0b1000 != 0;
+    let mut bits: u32 = 1;
+    if shift {
+        bits += 1;
+    }
+    if alt {
+        bits += 2;
+    }
+    if ctrl {
+        bits += 4;
+    }
+    let code: u32 = match key {
+        Key::Escape => 27,
+        Key::Return | Key::KP_Enter => 13,
+        Key::BackSpace => 127,
+        Key::Tab | Key::ISO_Left_Tab => 9,
+        _ => match key.to_unicode() {
+            Some(c) if !c.is_control() => {
+                if ctrl {
+                    // Ctrl+letter uses the unshifted letter codepoint.
+                    c.to_ascii_lowercase() as u32
+                } else {
+                    c as u32
+                }
+            }
+            _ => return None,
+        },
+    };
+    let ambiguous = code == 27
+        || (code == 13 && (shift || alt || ctrl))
+        || (code == 127 && (ctrl || alt))
+        || (code == 9 && (ctrl || alt))
+        || ctrl
+        || alt;
+    if !report_all && !ambiguous {
+        return None;
+    }
+    if !report_all && !ctrl && !alt && code > 31 {
+        return None;
+    }
+    Some(format!("\x1b[{code};{bits}u").into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +240,27 @@ mod tests {
             translate(Key::Page_Up, ModifierType::empty()),
             Some(KeyAction::ScrollLines(n)) if n > 0
         ));
+    }
+    #[test]
+    fn kitty_disambiguate_encodes_ctrl_and_alt() {
+        let ctrl = ModifierType::CONTROL_MASK;
+        assert_eq!(encode_kitty(Key::c, ctrl, 1).unwrap(), b"\x1b[99;5u");
+        let alt = ModifierType::ALT_MASK;
+        assert_eq!(encode_kitty(Key::a, alt, 1).unwrap(), b"\x1b[97;3u");
+        // Plain letters stay legacy under disambiguate-only.
+        assert_eq!(encode_kitty(Key::a, ModifierType::empty(), 1), None);
+        // Plain letters encode under report-all (bit 3).
+        assert_eq!(
+            encode_kitty(Key::a, ModifierType::empty(), 0b1001).unwrap(),
+            b"\x1b[97;1u"
+        );
+        // Esc alone is ambiguous even with no modifiers.
+        assert_eq!(
+            encode_kitty(Key::Escape, ModifierType::empty(), 1).unwrap(),
+            b"\x1b[27;1u"
+        );
+        // Shift+Return.
+        let shift = ModifierType::SHIFT_MASK;
+        assert_eq!(encode_kitty(Key::Return, shift, 1).unwrap(), b"\x1b[13;2u");
     }
 }
