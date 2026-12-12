@@ -84,3 +84,21 @@ not validate against today's mirrors). The build script attempts
 the import (download-then-verify) but expect it to fail until ALARM
 publishes a fresh rootfs; there is no official Arch ARM container
 image on Docker Hub. The other seven targets are unaffected.
+
+## Release flow (`ship.zsh --all-distros-pibble`)
+
+The Umbra-wide release script `~/Projects/UmbraProject/ship.zsh`
+drives Pibble end-to-end (alongside UmbraStudio/Note/GWD):
+
+```sh
+ship.zsh --all-distros-pibble
+# build: nix x86_64+aarch64, then ./packaging/build-all.sh (all 8 targets)
+# commit+pin: prompt for Pibble message + release number, commit, push,
+#             tag v<number>, gh release create with all artifacts attached
+#             (.deb/.rpm/.pkg.tar.zst + nix binaries as tar.zst per arch)
+# pin_in_umbra: Pibble is pinned in the UmbraOS flake by commit hash
+#             (source build), independent of the release assets
+```
+
+Arch ARM64 may fail (stale ALARM mirrors, see below); the flow warns
+and ships whatever built.

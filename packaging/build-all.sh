@@ -7,7 +7,7 @@
 # Usage: packaging/build-all.sh [target ...]   (default: all)
 # Native builds are fast;foreign-arch builds run under qemu-user
 # emulation (binfmt_misc on the host) and take substantially longer.
-set -eu
+set -u
 cd "$(dirname "$0")/.."
 OUT="$PWD/dist"
 mkdir -p "$OUT"
@@ -60,8 +60,13 @@ if [ $# -eq 0 ]; then
   set -- nix-x86_64 debian-amd64 fedora-amd64 arch-amd64 \
          nix-aarch64 debian-arm64 fedora-arm64 arch-arm64
 fi
+failed=0
 for t in "$@"; do
-  run_target "$t"
+  if ! run_target "$t"; then
+    echo "FAILED target: $t (continuing with remaining targets)" >&2
+    failed=1
+  fi
 done
-echo "All requested artifacts are in $OUT"
+echo "All requested artifacts are in $OUT (failures: $failed)"
 find "$OUT" -maxdepth 2 -name "*.deb" -o -maxdepth 2 -name "*.rpm" -o -maxdepth 2 -name "*.pkg.tar.*" 2>/dev/null | sort
+exit $failed
