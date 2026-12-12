@@ -1037,6 +1037,15 @@ pub mod imp {
     }
 
     impl AccessibleTextImpl for TerminalWidgetImp {
+        fn attributes(
+            &self,
+            _offset: u32,
+        ) -> Vec<(AccessibleTextRange, glib::GString, glib::GString)> {
+            // Terminal cells have no per-run text attributes yet. Keep this
+            // explicit instead of falling through to a parent interface.
+            Vec::new()
+        }
+
         fn default_attributes(&self) -> Vec<(glib::GString, glib::GString)> {
             let inner = self.inner.borrow();
             let family = inner

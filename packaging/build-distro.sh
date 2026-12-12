@@ -18,13 +18,11 @@ mkdir -p "$OUT"
 # Tarball of the working tree (top dir pibble-<version>/) for rpm/makepkg.
 make_tarball() {
   tarball="$OUT/pibble-$VERSION.tar.gz"
-  if [ ! -f "$tarball" ]; then
-    stage=$(mktemp -d)
-    mkdir -p "$stage/pibble-$VERSION"
-    tar --exclude=.git --exclude=target --exclude=dist --exclude=result -cf - . | tar -xf - -C "$stage/pibble-$VERSION"
-    tar -czf "$tarball" -C "$stage" "pibble-$VERSION"
-    rm -rf "$stage"
-  fi
+  stage=$(mktemp -d)
+  mkdir -p "$stage/pibble-$VERSION"
+  tar --exclude=.git --exclude=target --exclude=dist --exclude=result -cf - . | tar -xf - -C "$stage/pibble-$VERSION"
+  tar -czf "$tarball" -C "$stage" "pibble-$VERSION"
+  rm -rf "$stage"
   echo "$tarball"
 }
 
@@ -91,7 +89,7 @@ build_arch() {
       fi
       ;;
   esac
-  docker run --rm --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e http_proxy="${PIBBLE_PROXY:-http://192.168.49.1:8228}" -e https_proxy="${PIBBLE_PROXY:-http://192.168.49.1:8228}" -e HTTP_PROXY="${PIBBLE_PROXY:-http://192.168.49.1:8228}" -e HTTPS_PROXY="${PIBBLE_PROXY:-http://192.168.49.1:8228}" ${PLATFORM:+--platform "$PLATFORM"} -e VERSION="$VERSION" -v "$PWD:/src" -v "$tarball:/tmp/pibble.tar.gz:ro" -v "$OUT/arch:/out" -v pibble-cargo-cache:/home/builder/.cargo "$image" sh -c '
+  docker run --rm --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e CARGO_BUILD_JOBS="$(nproc)" ${PLATFORM:+--platform "$PLATFORM"} -e VERSION="$VERSION" -v "$PWD:/src" -v "$tarball:/tmp/pibble.tar.gz:ro" -v "$OUT/arch:/out" -v pibble-cargo-cache:/home/builder/.cargo "$image" sh -c '
     set -eu
     sed -i "1i Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
     pacman -Syu --noconfirm --needed base-devel cargo gtk4 pango cairo \
@@ -101,11 +99,11 @@ build_arch() {
     useradd -m builder
     chown -R builder:builder /home/builder/.cargo 2>/dev/null || true
     mkdir -p /tmp/pkgbuild && tar -xzf /tmp/pibble.tar.gz -C /tmp/pkgbuild
-    cp /src/packaging/PKGBUILD /tmp/pkgbuild/pibble-'"$VERSION"'/PKGBUILD
+    cp /src/packaging/PKGBUILD /tmp/pkgbuild/pibble-$VERSION/PKGBUILD
     # Point source at the local tarball instead of the GitHub release URL.
     cp /tmp/pibble.tar.gz /tmp/pkgbuild/pibble-$VERSION/pibble-$VERSION.tar.gz
-    sed -i "s|source=.*|source=(\"pibble-$VERSION.tar.gz\")|" /tmp/pkgbuild/pibble-'"$VERSION"'/PKGBUILD
-    sed -i "s|sha256sums=.*|sha256sums=('SKIP')|" /tmp/pkgbuild/pibble-'"$VERSION"'/PKGBUILD
+    sed -i "s|source=.*|source=(\"pibble-$VERSION.tar.gz\")|" /tmp/pkgbuild/pibble-$VERSION/PKGBUILD
+    sed -i "s|sha256sums=.*|sha256sums=(\"SKIP\")|" /tmp/pkgbuild/pibble-$VERSION/PKGBUILD
     chown -R builder /tmp/pkgbuild
     su builder -c "cd /tmp/pkgbuild/pibble-$VERSION && makepkg --clean --noconfirm" >/dev/null
     cp /tmp/pkgbuild/pibble-$VERSION/*.pkg.tar.* /out/
