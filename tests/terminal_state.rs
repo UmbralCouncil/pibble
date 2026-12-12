@@ -1,10 +1,8 @@
 //! Headless regressions for the logical terminal model (no GTK/PTY).
 
-use pibble::terminal::TerminalState;
-
 #[test]
 fn alternate_screen_isolates_and_restores() {
-    let mut t = TerminalState::new(8, 3, 100);
+    let mut t = new_pibble_engine(8, 3, 100);
     t.feed(b"main");
     t.feed(b"\x1b[?1049hALT");
     assert!(t.all_text().contains("ALT"));
@@ -15,7 +13,7 @@ fn alternate_screen_isolates_and_restores() {
 
 #[test]
 fn sustained_output_respects_history_cap() {
-    let mut t = TerminalState::new(80, 24, 1000);
+    let mut t = new_pibble_engine(80, 24, 1000);
     for i in 0..10_000 {
         t.feed(format!("line {i:05} abcdefghijklmnopqrstuvwxyz\r\n").as_bytes());
     }
@@ -27,14 +25,14 @@ fn sustained_output_respects_history_cap() {
 
 #[test]
 fn invalid_utf8_does_not_panic() {
-    let mut t = TerminalState::new(10, 2, 10);
+    let mut t = new_pibble_engine(10, 2, 10);
     t.feed(b"A\xffB\xc3\x28");
     assert!(t.all_text().contains('A'));
 }
 
 #[test]
 fn snapshot_after_scrolling_up() {
-    let mut t = TerminalState::new(8, 2, 100);
+    let mut t = new_pibble_engine(8, 2, 100);
     for i in 0..10 {
         t.feed(format!("r{i}\r\n").as_bytes());
     }
@@ -58,7 +56,7 @@ fn snapshot_after_scrolling_up() {
 
 // ---- Stage 1 engine-event pipeline regressions ----
 
-use pibble::terminal::{new_alacritty_engine, EngineEvent, Rgb, TerminalEngine};
+use pibble::terminal::{new_pibble_engine, EngineEvent, Rgb, TerminalEngine};
 
 fn pty_writes(events: &[EngineEvent]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -72,7 +70,7 @@ fn pty_writes(events: &[EngineEvent]) -> Vec<u8> {
 
 #[test]
 fn cursor_position_report_is_emitted() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     t.feed(b"ab\x1b[3;5H");
     let events = t.feed(b"\x1b[6n");
     assert_eq!(pty_writes(&events), b"\x1b[3;5R");
@@ -80,7 +78,7 @@ fn cursor_position_report_is_emitted() {
 
 #[test]
 fn primary_da_reply_is_emitted() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     let events = t.feed(b"\x1b[c");
     let reply = pty_writes(&events);
     assert!(reply.starts_with(b"\x1b[?"), "DA1 reply: {reply:?}");
@@ -89,7 +87,7 @@ fn primary_da_reply_is_emitted() {
 
 #[test]
 fn secondary_da_reply_is_emitted() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     let events = t.feed(b"\x1b[>c");
     let reply = pty_writes(&events);
     assert!(reply.starts_with(b"\x1b[>"), "DA2 reply: {reply:?}");
@@ -101,14 +99,14 @@ fn secondary_da_reply_is_emitted() {
 
 #[test]
 fn decrqm_mode_report_is_emitted() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     let events = t.feed(b"\x1b[?25$p"); // query cursor visibility (DECTCEM)
     assert_eq!(pty_writes(&events), b"\x1b[?25;1$y");
 }
 
 #[test]
 fn window_title_and_bell_events() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     let events = t.feed(b"\x1b]2;My Title\x07");
     assert!(
         matches!(&events[..], [EngineEvent::Title(s)] if s == "My Title"),
@@ -120,7 +118,7 @@ fn window_title_and_bell_events() {
 
 #[test]
 fn osc52_store_is_decoded_and_surfaced() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     // "hello" base64-encoded, OSC 52 'c' (clipboard) store.
     let events = t.feed(b"\x1b]52;c;aGVsbG8=\x07");
     assert!(
@@ -131,7 +129,7 @@ fn osc52_store_is_decoded_and_surfaced() {
 
 #[test]
 fn color_query_formatter_produces_reply() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     let events = t.feed(b"\x1b]10;?\x07"); // query default foreground
     let format = events
         .iter()
@@ -146,7 +144,7 @@ fn color_query_formatter_produces_reply() {
 
 #[test]
 fn text_area_size_formatter_produces_reply() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     let events = t.feed(b"\x1b[14t"); // XTWINOPS: report text area size in chars
     let format = events
         .iter()
@@ -167,14 +165,14 @@ fn text_area_size_formatter_produces_reply() {
 
 #[test]
 fn plain_output_emits_no_pty_writes() {
-    let mut t = TerminalState::new(80, 24, 100);
+    let mut t = new_pibble_engine(80, 24, 100);
     let events = t.feed(b"just some ordinary output\n");
     assert!(pty_writes(&events).is_empty(), "{events:?}");
 }
 
 #[test]
 fn engine_trait_object_path_works() {
-    let mut engine: Box<dyn TerminalEngine> = new_alacritty_engine(80, 24, 100);
+    let mut engine: Box<dyn TerminalEngine> = new_pibble_engine(80, 24, 100);
     engine.feed(b"hello");
     let events = engine.feed(b"\x1b[6n");
     assert!(!pty_writes(&events).is_empty());
@@ -188,7 +186,7 @@ fn engine_trait_object_path_works() {
 
 #[test]
 fn split_feed_multibyte_sequence() {
-    let mut t = TerminalState::new(10, 2, 10);
+    let mut t = new_pibble_engine(10, 2, 10);
     t.feed(b"caf\xc3"); // first half of é
     t.feed(b"\xa9!");
     assert!(t.all_text().starts_with("café!"), "{:?}", t.all_text());
@@ -199,7 +197,7 @@ fn split_feed_multibyte_sequence() {
 fn truncated_utf8_at_end_is_held_not_replaced() {
     // Current engine behaviour: an incomplete trailing sequence is pending,
     // not yet rendered as U+FFFD. A later feed completes or replaces it.
-    let mut t = TerminalState::new(10, 2, 10);
+    let mut t = new_pibble_engine(10, 2, 10);
     t.feed(b"A\xc3");
     assert_eq!(t.all_text().trim_end(), "A");
     assert_eq!(t.caret_offset(), 1);
@@ -212,7 +210,7 @@ fn zwj_sequence_current_behaviour_documented() {
     // Known limitation (assessment §4): ZWJ emoji are stored as two wide
     // cells with the ZWJ in the first cell's zero-width list; the text
     // projection preserves the scalar sequence; cursor advances 4 columns.
-    let mut t = TerminalState::new(10, 2, 10);
+    let mut t = new_pibble_engine(10, 2, 10);
     t.feed("👩\u{200d}💻".as_bytes());
     assert!(t.all_text().contains("👩\u{200d}💻"), "{:?}", t.all_text());
     assert_eq!(t.cursor_abs().1, 4);
@@ -221,7 +219,7 @@ fn zwj_sequence_current_behaviour_documented() {
 
 #[test]
 fn wide_char_at_last_column_wraps() {
-    let mut t = TerminalState::new(4, 3, 10);
+    let mut t = new_pibble_engine(4, 3, 10);
     t.feed("abc界".as_bytes());
     assert!(t.all_text().starts_with("abc\n界"), "{:?}", t.all_text());
     assert_eq!(t.cursor_abs(), (1, 2));
@@ -229,7 +227,7 @@ fn wide_char_at_last_column_wraps() {
 
 #[test]
 fn alt_screen_preserves_history_and_main() {
-    let mut t = TerminalState::new(8, 2, 100);
+    let mut t = new_pibble_engine(8, 2, 100);
     t.feed(b"l1\r\nl2\r\nl3\r\nl4");
     assert_eq!(t.history_size(), 2);
     t.feed(b"\x1b[?1049hALT1\r\nALT2");
@@ -243,7 +241,7 @@ fn alt_screen_preserves_history_and_main() {
 
 #[test]
 fn resize_mid_output_caret_stays_consistent() {
-    let mut t = TerminalState::new(20, 3, 100);
+    let mut t = new_pibble_engine(20, 3, 100);
     t.feed(b"hello world this is");
     assert_eq!(t.caret_offset(), 19);
     t.resize(10, 3); // reflows the 19-char line onto two rows
@@ -258,7 +256,7 @@ fn resize_mid_output_caret_stays_consistent() {
 
 #[test]
 fn wrapped_line_selection_offsets() {
-    let mut t = TerminalState::new(5, 3, 10);
+    let mut t = new_pibble_engine(5, 3, 10);
     t.feed(b"abcdefghij");
     let all = t.all_text();
     assert_eq!(all.trim_end(), "abcde\nfghij");
@@ -269,7 +267,7 @@ fn wrapped_line_selection_offsets() {
 
 #[test]
 fn historical_selection_offsets() {
-    let mut t = TerminalState::new(8, 2, 100);
+    let mut t = new_pibble_engine(8, 2, 100);
     for i in 0..10 {
         t.feed(format!("r{i}\r\n").as_bytes());
     }
@@ -289,7 +287,7 @@ fn historical_selection_offsets() {
 
 #[test]
 fn caret_unaffected_by_viewport_scroll() {
-    let mut t = TerminalState::new(8, 2, 100);
+    let mut t = new_pibble_engine(8, 2, 100);
     for i in 0..10 {
         t.feed(format!("r{i}\r\n").as_bytes());
     }

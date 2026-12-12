@@ -17,11 +17,8 @@ components are consumed as published crates. If code is vendored in
 future, the relevant licence and copyright notices must be added here
 and in the vendored files before landing.
 
-- alacritty_terminal 0.26.0 — Apache License 2.0
-  Copyright (c) the Alacritty contributors.
-  https://github.com/alacritty/alacritty
-
-- vte 0.15 (via alacritty_terminal::vte) — Apache License 2.0 OR MIT
+- vte 0.15 (direct dependency; formerly also reached via
+  alacritty_terminal, which is no longer used) — Apache License 2.0 OR MIT
   Copyright (c) 2016 Joe Wilm and the Alacritty contributors.
 
 - portable-pty 0.9 — MIT License

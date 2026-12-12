@@ -236,7 +236,7 @@ fn resize_while_output_arriving() {
     if !Path::new("/bin/sh").exists() {
         return;
     }
-    use pibble::terminal::TerminalState;
+    use pibble::terminal::new_pibble_engine;
     let session = Session::spawn_with(
         Path::new("/bin/sh"),
         &[
@@ -247,7 +247,7 @@ fn resize_while_output_arriving() {
         24,
     )
     .unwrap();
-    let mut term = TerminalState::new(80, 24, 20_000);
+    let mut term = new_pibble_engine(80, 24, 20_000);
     let sizes: [(u16, u16); 4] = [(40, 10), (120, 40), (20, 5), (80, 24)];
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut batch = 0usize;
@@ -287,7 +287,7 @@ fn accessibility_projection_under_sustained_output() {
         return;
     }
     use pibble::accessibility;
-    use pibble::terminal::TerminalState;
+    use pibble::terminal::new_pibble_engine;
     let mut session = Session::spawn_with(
         Path::new("/bin/sh"),
         &[
@@ -298,7 +298,7 @@ fn accessibility_projection_under_sustained_output() {
         24,
     )
     .unwrap();
-    let mut term = TerminalState::new(80, 24, 20_000);
+    let mut term = new_pibble_engine(80, 24, 20_000);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());

@@ -11,7 +11,7 @@
 //! so the caveat is data, not just prose.
 
 use pibble::render::group_runs;
-use pibble::terminal::TerminalState;
+use pibble::terminal::new_pibble_engine;
 use std::time::{Duration, Instant};
 
 fn ms(d: Duration) -> f64 {
@@ -21,7 +21,7 @@ fn ms(d: Duration) -> f64 {
 fn cpu_bench() {
     // 1. Scrolling simple lines: feed 1 line + snapshot + group all rows.
     for (label, make_line) in [("scroll_simple", 0u8), ("unicode_heavy", 1u8)] {
-        let mut t = TerminalState::new(80, 24, 20_000);
+        let mut t = new_pibble_engine(80, 24, 20_000);
         for i in 0..1000 {
             let _ = t.feed(format!("{i:06} git status {}\r\n", "x".repeat(40)).as_bytes());
         }
@@ -51,7 +51,7 @@ fn cpu_bench() {
     }
 
     // 2. Large scrollback: feed cost, then projection costs at 20k lines.
-    let mut t = TerminalState::new(80, 24, 20_000);
+    let mut t = new_pibble_engine(80, 24, 20_000);
     let start = Instant::now();
     for i in 0..100_000 {
         let _ =
@@ -87,7 +87,7 @@ fn cpu_bench() {
     measure("total_chars_20k", 50, Box::new(|| t.total_chars()));
 
     // 3. Resize storm while output arrives.
-    let mut t = TerminalState::new(80, 24, 20_000);
+    let mut t = new_pibble_engine(80, 24, 20_000);
     let start = Instant::now();
     let mut sink = 0usize;
     for i in 0..200 {
@@ -117,7 +117,7 @@ mod frames {
     use gtk4::prelude::*;
     use gtk4::subclass::prelude::*;
     use pibble::render::{self, LayoutCache};
-    use pibble::terminal::TerminalState;
+    use pibble::terminal::new_pibble_engine;
     use std::cell::{Cell, RefCell};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -130,7 +130,7 @@ mod frames {
     }
 
     pub struct ProbeImp {
-        state: RefCell<TerminalState>,
+        state: RefCell<Box<dyn TerminalEngine>>,
         font: gtk4::pango::FontDescription,
         cell: RefCell<(f64, f64)>,
         cache: RefCell<LayoutCache>,
@@ -209,7 +209,7 @@ mod frames {
             let probe: Probe = glib::Object::new();
             {
                 let imp = probe.imp();
-                *imp.state.borrow_mut() = TerminalState::new(80, 24, 20_000);
+                *imp.state.borrow_mut() = new_pibble_engine(80, 24, 20_000);
                 // Replace imp fields that Object::new defaulted: font/cache usage
                 // are already initialised in default via `new` below; cell starts 0.
             }
@@ -300,7 +300,7 @@ mod frames {
     impl Default for ProbeImp {
         fn default() -> Self {
             Self {
-                state: RefCell::new(TerminalState::new(80, 24, 20_000)),
+                state: RefCell::new(new_pibble_engine(80, 24, 20_000)),
                 font: gtk4::pango::FontDescription::from_string("Monospace 11"),
                 cell: RefCell::new((0.0, 0.0)),
                 cache: RefCell::new(LayoutCache::default()),

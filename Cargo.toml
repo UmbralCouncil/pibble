@@ -14,10 +14,9 @@ name = "pibble"
 path = "src/main.rs"
 
 [dependencies]
-alacritty_terminal = "=0.26.0"
 portable-pty = "0.9"
 libc = "0.2"
-vte = "=0.15.0"
+vte = { version = "=0.15.0", features = ["ansi"] }
 unicode-width = "0.2"
 base64 = "0.22"
 gtk4 = { version = "0.10", features = ["v4_16"] }

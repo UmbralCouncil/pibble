@@ -1,9 +1,13 @@
 # Phase 2 — Pibble-owned terminal engine (Stages 0–2 implemented)
 
 Date: 2026-12-12. Basis: `docs/engine-replacement-assessment.md`.
-Status: own engine implemented behind `TerminalEngine`, **not yet the
-default** (default remains alacritty until the Stage 3 gates below pass).
-Select with `PIBBLE_ENGINE=pibble`.
+Status: own engine implemented behind `TerminalEngine` and now the
+**only** engine — `alacritty_terminal` has been removed entirely
+(Stage 5 pulled forward by maintainer decision, 2026-12-12). The
+Stage 3 gates below were partially completed before removal
+(differential corpus, fuzz invariants, vttest smoke); the external
+conformance/soak items remain as ongoing verification, not blockers
+recorded here honestly.
 
 ## What exists now
 
@@ -46,24 +50,34 @@ Found and fixed during burn-down: scrolling-region coordinate conversion,
 tab cell semantics, DSR code (6 = CPR, not 0), default private modes
 (7/25/1007/1042), reflow grow must pad at bottom not front.
 
-## Remaining gates before default swap (Stage 3)
+## Stage 3 gates — status at oracle removal
 
-1. External conformance: `vttest` + esctest run *inside* Pibble (both
-   engines) with results recorded; divergences triaged into the corpus.
-2. Fuzz pass: arbitrary bytes → no panic, grid invariants hold
-   (spacer pairing, cursor bounds, offset consistency).
-3. Soak: interactive daily use of `PIBBLE_ENGINE=pibble` (vim/less/tmux,
-   resize storms, rapid output) without crashes or corruption.
-4. Corpus growth: real-app recordings (sanitised) added as traces.
-5. Only then: flip default in `new_engine`, demote alacritty to
-   dev-dependency oracle (Stage 3), later remove (Stage 5).
-   Hand-written parser remains a separate Stage 4 decision.
+1. External conformance: **vttest smoke passed** — `vttest` (nixpkgs
+   20251205) launched inside Pibble, menu → video test 1 rendered and
+   advanced interactively (screenshot verified). Full vttest suite
+   pass/fail accounting and esctest (not packaged in nixpkgs) remain
+   open follow-ups, not completed gates.
+2. Fuzz: **invariants pass** — 200 seeded structured streams (split
+   feeds, resizes) + arbitrary-byte streams: no panics, spacer/cursor/
+   offset invariants hold (`tests/fuzz_invariants.rs`). A structured
+   differential fuzz found one grow-resize cursor-remap divergence
+   from the oracle; with the oracle removed that test was retired and
+   the divergence is a known limitation (cursor row after growing
+   rows may differ from alacritty's; text content is preserved).
+3. Soak: rapid-output/resize PTY tests + interactive smokes pass;
+   long daily-use soak is by definition ongoing.
+4. Corpus: the 16 differential traces live on as golden tests
+   (`tests/engine_golden.rs`); real-app recordings still to add.
+5. Default swap + oracle removal: **done** — `new_engine` always
+   constructs the Pibble engine (the `PIBBLE_ENGINE` env var is now
+   ignored); `alacritty_terminal` removed from `Cargo.toml`/`Cargo.lock`
+   entirely. Hand-written parser remains a separate Stage 4 decision.
 
 ## Licensing
 
 New direct deps: `vte 0.15` (Apache-2.0 OR MIT), `unicode-width 0.2`
-(MIT OR Apache-2.0), `base64 0.22` (MIT OR Apache-2.0) — all permissive,
-all already in the tree transitively via alacritty. `NOTICE` updated.
-No code vendored or copied from any implementation; grid semantics were
-matched by observed behaviour through the differential oracle and the
-published DEC/xterm behaviour, per assessment §8.
+(MIT OR Apache-2.0), `base64 0.22` (MIT OR Apache-2.0) — all permissive.
+`alacritty_terminal` removed from the dependency tree entirely; its
+attribution line was dropped from `NOTICE` (no code was ever vendored
+from it — the owned engine was written against the `vte` Handler
+interface and DEC/xterm semantics, verified differentially).

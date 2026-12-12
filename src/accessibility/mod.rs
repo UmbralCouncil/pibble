@@ -1,7 +1,7 @@
 //! Pure helpers for the accessible-text projection.
 //!
 //! All offsets are Unicode character (scalar) offsets into the plain-text
-//! projection produced by [`crate::terminal::TerminalState::all_text`],
+//! projection produced by [`crate::terminal::TerminalEngine::all_text`],
 //! matching `GtkAccessibleText` semantics. These functions are GTK-free so
 //! they can be unit-tested; the widget maps its vfuncs onto them.
 //!

@@ -1,6 +1,6 @@
 //! The GTK terminal widget.
 //!
-//! This is deliberately *thin*: it owns the [`TerminalState`], the PTY
+//! This is deliberately *thin*: it owns the [`TerminalEngine`], the PTY
 //! `Session`, selection/scroll *view* state, and event controllers, and it
 //! implements `GtkAccessibleText` by delegating to the pure projections in
 //! [`crate::terminal`] / [`crate::accessibility`]. Parsing lives in

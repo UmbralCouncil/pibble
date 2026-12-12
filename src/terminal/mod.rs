@@ -1,23 +1,18 @@
-//! Logical terminal state: owns the VT engine (`alacritty_terminal`) and
-//! exposes immutable snapshots plus plain-text projections.
+//! Logical terminal state: the `TerminalEngine` trait, engine events,
+//! snapshots and plain-text projection types. The concrete engine is
+//! Pibble-owned (`pibble_engine`); no third-party terminal engine is
+//! linked (alacritty_terminal was removed entirely in Phase 2 Stage 5).
 //!
 //! This module has no GTK or PTY dependency. Rendering and accessibility
-//! consume [`Snapshot`]/[`TerminalState::all_text`] read-only; neither mutates
+//! consume [`Snapshot`]/[`TerminalEngine::all_text`] read-only; neither mutates
 //! terminal contents. Unicode is handled at the *cell* level: a wide cell
 //! holds one `char` plus zero-width combining characters and occupies two
 //! columns. Text offsets are Unicode scalar counts (matching GTK's
 //! `GtkAccessibleText` character offsets) and wide-spacer filler cells
 //! contribute no characters to the text projection.
 
-use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Cell;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{test::TermSize, ClipboardType, Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb as TermRgb, StdSyncHandler};
-use std::cell::RefCell;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use vte::ansi::{Color, NamedColor, Rgb as TermRgb};
 
 /// An sRGB color resolved to concrete bytes (theme/indexed colors resolved).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,7 +124,7 @@ pub struct CellSnap {
     pub italic: bool,
     pub underline: bool,
     pub wide_spacer: bool,
-    /// Global character offset of this cell in [`TerminalState::all_text`]
+    /// Global character offset of this cell in [`TerminalEngine::all_text`]
     /// coordinates (for spacers: the offset of the preceding wide char + its
     /// char count; rendering/selection only use non-spacer cells).
     pub offset: usize,
@@ -213,7 +208,7 @@ impl TextAreaSizeFormatter {
 /// Side-effect events emitted by the terminal engine while parsing.
 ///
 /// Ownership (Stage 1 pipeline): the *engine* decides an event occurred;
-/// `TerminalState::feed` collects and returns them; the *widget* applies
+/// `TerminalEngine::feed` collects and returns them; the *widget* applies
 /// policy (PTY write-back, window title, clipboard deny-by-default, bell
 /// log); the *PTY layer* only transports bytes. The engine never touches
 /// GTK, the clipboard, or the PTY directly.
@@ -256,68 +251,9 @@ pub enum EngineEvent {
     ChildExit(Option<i32>),
 }
 
-fn map_clipboard_kind(kind: ClipboardType) -> ClipboardKind {
-    match kind {
-        ClipboardType::Clipboard => ClipboardKind::Clipboard,
-        ClipboardType::Selection => ClipboardKind::Selection,
-    }
-}
-
-/// Shared collecting listener cloned into the `Term`. `feed()` drains it.
-#[derive(Clone, Default)]
-struct CollectingListener {
-    events: Arc<Mutex<Vec<EngineEvent>>>,
-}
-
-impl EventListener for CollectingListener {
-    fn send_event(&self, event: TermEvent) {
-        let mapped = match event {
-            TermEvent::MouseCursorDirty => EngineEvent::MouseCursorDirty,
-            TermEvent::Title(title) => EngineEvent::Title(title),
-            TermEvent::ResetTitle => EngineEvent::ResetTitle,
-            TermEvent::ClipboardStore(kind, text) => EngineEvent::ClipboardStore {
-                kind: map_clipboard_kind(kind),
-                text,
-            },
-            TermEvent::ClipboardLoad(kind, format) => EngineEvent::ClipboardLoad {
-                kind: map_clipboard_kind(kind),
-                format: ClipboardFormatter(format),
-            },
-            TermEvent::ColorRequest(index, format) => EngineEvent::ColorRequest {
-                index,
-                format: ColorFormatter(Arc::new(move |rgb: Rgb| {
-                    format(TermRgb {
-                        r: rgb.0,
-                        g: rgb.1,
-                        b: rgb.2,
-                    })
-                })),
-            },
-            TermEvent::PtyWrite(text) => EngineEvent::PtyWrite(text.into_bytes()),
-            TermEvent::TextAreaSizeRequest(format) => EngineEvent::TextAreaSizeRequest {
-                format: TextAreaSizeFormatter(Arc::new(move |size: TextAreaSize| {
-                    format(WindowSize {
-                        num_lines: size.rows,
-                        num_cols: size.cols,
-                        cell_width: size.cell_width_px,
-                        cell_height: size.cell_height_px,
-                    })
-                })),
-            },
-            TermEvent::CursorBlinkingChange => EngineEvent::CursorBlinkingChange,
-            TermEvent::Wakeup => EngineEvent::Wakeup,
-            TermEvent::Bell => EngineEvent::Bell,
-            TermEvent::Exit => EngineEvent::Exit,
-            TermEvent::ChildExit(status) => EngineEvent::ChildExit(status.code()),
-        };
-        self.events.lock().unwrap().push(mapped);
-    }
-}
-
 /// The engine contract the rest of Pibble depends on. Stage 1: only the
-/// alacritty-backed implementation exists. Stage 2 (assessment §6) adds a
-/// Pibble-owned grid/model implementation behind this same trait; the
-/// widget, renderer, and accessibility layers must not change.
+/// implemented by the Pibble-owned engine (`pibble_engine`); the widget,
+/// renderer, and accessibility layers depend only on this trait.
 pub trait TerminalEngine {
     /// Feed PTY bytes; returns engine events (replies, title, ...) in order.
     fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent>;
@@ -335,422 +271,29 @@ pub trait TerminalEngine {
     fn position_of_offset(&self, offset: usize) -> (usize, usize);
     fn caret_offset(&self) -> u32;
     fn bracketed_paste(&self) -> bool;
-}
-
-/// Construct the current (alacritty-backed) engine as a trait object.
-pub fn new_alacritty_engine(cols: u16, rows: u16, scrollback: usize) -> Box<dyn TerminalEngine> {
-    Box::new(TerminalState::new(cols, rows, scrollback))
+    /// `(absolute_line, col)` of the cursor.
+    fn cursor_abs(&self) -> (usize, usize);
 }
 
 pub mod pibble_engine;
 
-/// Construct the Pibble-owned engine (Phase 2) as a trait object.
+/// Construct the Pibble-owned engine as a trait object.
 pub fn new_pibble_engine(cols: u16, rows: u16, scrollback: usize) -> Box<dyn TerminalEngine> {
     Box::new(pibble_engine::PibbleEngine::new(cols, rows, scrollback))
 }
 
-/// Select the engine by `PIBBLE_ENGINE` env (`pibble` or `alacritty`,
-/// default alacritty until the Phase 2 parity gates pass).
+/// Construct the terminal engine. (The `PIBBLE_ENGINE` env var is
+/// ignored now that only the Pibble-owned engine remains.)
 pub fn new_engine(cols: u16, rows: u16, scrollback: usize) -> Box<dyn TerminalEngine> {
-    match std::env::var("PIBBLE_ENGINE").ok().as_deref() {
-        Some("pibble") => new_pibble_engine(cols, rows, scrollback),
-        _ => new_alacritty_engine(cols, rows, scrollback),
-    }
-}
-
-/// Logical terminal state. The single owner of the `Term` grid.
-pub struct TerminalState {
-    term: Term<CollectingListener>,
-    processor: Processor<StdSyncHandler>,
-    listener_events: Arc<Mutex<Vec<EngineEvent>>>,
-    /// Bumped on every feed/resize; invalidates `line_len_cache`.
-    generation: u64,
-    /// Per-absolute-line trimmed char lengths for the current generation.
-    /// `snapshot()` needs the char offset of the first viewport line, which
-    /// otherwise rescans every history line on every frame (measured
-    /// ~167 ms per snapshot at 20k lines in a debug build, Phase 1.1 bench).
-    /// A feed invalidates conservatively (the parser may touch any line);
-    /// repeated snapshots without intervening output (scroll, repaint,
-    /// resize-driven redraws) hit the cache.
-    line_len_cache: RefCell<Option<(u64, Vec<usize>)>>,
-}
-
-impl TerminalState {
-    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
-        let config = Config {
-            scrolling_history: scrollback,
-            ..Default::default()
-        };
-        let listener_events = Arc::new(Mutex::new(Vec::new()));
-        let listener = CollectingListener {
-            events: Arc::clone(&listener_events),
-        };
-        let term = Term::new(
-            config,
-            &TermSize::new(cols as usize, rows as usize),
-            listener,
-        );
-        Self {
-            term,
-            processor: Processor::new(),
-            listener_events,
-            generation: 0,
-            line_len_cache: RefCell::new(None),
-        }
-    }
-
-    /// Feed raw PTY bytes through the VT parser. Bytes are untrusted input;
-    /// the parser handles malformed sequences by design. Returns engine
-    /// events emitted while processing (device replies to write back to
-    /// the PTY, title/clipboard/bell notifications) in order.
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent> {
-        self.generation = self.generation.wrapping_add(1);
-        self.processor.advance(&mut self.term, bytes);
-        std::mem::take(&mut *self.listener_events.lock().unwrap())
-    }
-
-    pub fn resize(&mut self, cols: u16, rows: u16) {
-        if cols == 0 || rows == 0 {
-            return;
-        }
-        self.generation = self.generation.wrapping_add(1);
-        self.term
-            .resize(TermSize::new(cols as usize, rows as usize));
-    }
-
-    pub fn columns(&self) -> usize {
-        self.term.columns()
-    }
-
-    pub fn rows(&self) -> usize {
-        self.term.screen_lines()
-    }
-
-    pub fn history_size(&self) -> usize {
-        self.term.grid().history_size()
-    }
-
-    /// Total addressable lines: scrollback + visible screen.
-    pub fn total_lines(&self) -> usize {
-        self.history_size() + self.rows()
-    }
-
-    pub fn bracketed_paste(&self) -> bool {
-        self.term.mode().contains(TermMode::BRACKETED_PASTE)
-    }
-
-    fn cell_text(cell: &Cell) -> String {
-        let mut s = String::with_capacity(4);
-        s.push(cell.c);
-        if let Some(zw) = cell.zerowidth() {
-            for ch in zw {
-                s.push(*ch);
-            }
-        }
-        s
-    }
-
-    fn is_spacer(cell: &Cell) -> bool {
-        cell.flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-    }
-
-    /// Cell at absolute line (0 = oldest scrollback line) and column.
-    fn cell_at(&self, abs_line: usize, col: usize) -> &Cell {
-        let line = Line(abs_line as i32 - self.history_size() as i32);
-        &self.term.grid()[line][Column(col)]
-    }
-
-    /// Number of characters in the trimmed text of one absolute line.
-    pub fn line_char_len(&self, abs_line: usize) -> usize {
-        let mut last_non_space: Option<usize> = None;
-        let mut count = 0usize;
-        for col in 0..self.columns() {
-            let cell = self.cell_at(abs_line, col);
-            if Self::is_spacer(cell) {
-                continue;
-            }
-            count += Self::cell_text(cell).chars().count();
-            if cell.c != ' ' {
-                last_non_space = Some(count);
-            }
-        }
-        last_non_space.unwrap_or(0)
-    }
-
-    /// Trimmed plain text of one absolute line.
-    pub fn line_text(&self, abs_line: usize) -> String {
-        let mut s = String::new();
-        let mut chars = 0usize;
-        let limit = self.line_char_len(abs_line);
-        for col in 0..self.columns() {
-            if chars >= limit {
-                break;
-            }
-            let cell = self.cell_at(abs_line, col);
-            if Self::is_spacer(cell) {
-                continue;
-            }
-            let text = Self::cell_text(cell);
-            chars += text.chars().count();
-            s.push_str(&text);
-        }
-        s
-    }
-
-    /// Full text projection: every scrollback + visible line, `'\n'`-joined,
-    /// trailing spaces trimmed per line. This is the string the accessible
-    /// text interface exposes; offsets into it are character offsets.
-    pub fn all_text(&self) -> String {
-        let total = self.total_lines();
-        let mut out = String::new();
-        for line in 0..total {
-            if line > 0 {
-                out.push('\n');
-            }
-            out.push_str(&self.line_text(line));
-        }
-        out
-    }
-
-    /// Total number of characters in `all_text()` without building it.
-    /// Used by the widget's poll loop to compute accessible insert/remove
-    /// ranges without allocating the whole projection twice per batch.
-    pub fn total_chars(&self) -> usize {
-        let mut n = 0usize;
-        for line in 0..self.total_lines() {
-            n += self.line_char_len(line) + 1;
-        }
-        n.saturating_sub(1)
-    }
-
-    /// Character offset (in `all_text` coordinates) of the start of the cell
-    /// at (`abs_line`, `col`), clamped to that line's trimmed length.
-    pub fn char_offset(&self, abs_line: usize, col: usize) -> usize {
-        let mut offset = 0usize;
-        for line in 0..abs_line.min(self.total_lines()) {
-            offset += self.line_char_len(line) + 1; // +1 for '\n'
-        }
-        if abs_line >= self.total_lines() {
-            return offset.saturating_sub(1);
-        }
-        let limit = self.line_char_len(abs_line);
-        let mut chars = 0usize;
-        for c in 0..col.min(self.columns()) {
-            let cell = self.cell_at(abs_line, c);
-            if Self::is_spacer(cell) {
-                continue;
-            }
-            chars += Self::cell_text(cell).chars().count();
-            if chars >= limit {
-                return offset + limit;
-            }
-        }
-        offset + chars.min(limit)
-    }
-
-    /// `(absolute_line, column)` for a global char offset. Column is a cell
-    /// column (wide chars advance it by 2 via their spacer cell).
-    pub fn position_of_offset(&self, offset: usize) -> (usize, usize) {
-        let mut remaining = offset;
-        for abs_line in 0..self.total_lines() {
-            let len = self.line_char_len(abs_line);
-            if remaining <= len {
-                // Walk cells counting chars until remaining is consumed.
-                let mut chars = 0usize;
-                for col in 0..self.columns() {
-                    if chars >= remaining {
-                        return (abs_line, col);
-                    }
-                    let cell = self.cell_at(abs_line, col);
-                    if Self::is_spacer(cell) {
-                        continue;
-                    }
-                    chars += Self::cell_text(cell).chars().count();
-                }
-                return (abs_line, self.columns());
-            }
-            remaining -= len + 1; // +1 newline
-        }
-        let last = self.total_lines().saturating_sub(1);
-        (last, self.columns())
-    }
-
-    /// Absolute line of the visible cursor, and its column.
-    pub fn cursor_abs(&self) -> (usize, usize) {
-        let point = self.term.grid().cursor.point;
-        (
-            self.history_size() + point.line.0.max(0) as usize,
-            point.column.0,
-        )
-    }
-
-    pub fn cursor_offset(&self) -> usize {
-        let (line, col) = self.cursor_abs();
-        self.char_offset(line, col)
-    }
-
-    /// Caret offset for the accessibility interface. When scrolled up, the
-    /// caret is still the live cursor position (review navigation is the
-    /// widget's scroll offset, announced separately).
-    pub fn caret_offset(&self) -> u32 {
-        self.cursor_offset() as u32
-    }
-
-    /// Trimmed char lengths of every absolute line, cached per generation.
-    fn line_lengths(&self) -> Vec<usize> {
-        {
-            let cache = self.line_len_cache.borrow();
-            if let Some((gen, lengths)) = cache.as_ref() {
-                if *gen == self.generation && lengths.len() == self.total_lines() {
-                    return lengths.clone();
-                }
-            }
-        }
-        let lengths: Vec<usize> = (0..self.total_lines())
-            .map(|line| self.line_char_len(line))
-            .collect();
-        *self.line_len_cache.borrow_mut() = Some((self.generation, lengths.clone()));
-        lengths
-    }
-
-    /// Snapshot of the viewport. `scroll_offset` lines up from the bottom
-    /// (0 = live). Clamped to available history.
-    pub fn snapshot(&self, scroll_offset: usize) -> Snapshot {
-        let rows = self.rows();
-        let cols = self.columns();
-        let history = self.history_size();
-        let total = history + rows;
-        let scroll = scroll_offset.min(history);
-        let top = total - rows - scroll;
-
-        // Character offset of the first viewport line (cached line lengths;
-        // see `line_len_cache`).
-        let lengths = self.line_lengths();
-        let mut line_offset: usize = lengths[..top].iter().map(|len| len + 1).sum();
-
-        let mut lines = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let abs = top + r;
-            let limit = lengths[abs];
-            let mut chars = 0usize;
-            let mut row_cells = Vec::with_capacity(cols);
-            for col in 0..cols {
-                let cell = self.cell_at(abs, col);
-                let spacer = Self::is_spacer(cell);
-                let text = if spacer {
-                    String::new()
-                } else {
-                    Self::cell_text(cell)
-                };
-                let cell_chars = text.chars().count();
-                let mut fg = resolve_color(cell.fg);
-                let mut bg = resolve_color(cell.bg);
-                if cell.flags.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if cell.flags.contains(Flags::HIDDEN) {
-                    fg = bg;
-                }
-                row_cells.push(CellSnap {
-                    offset: line_offset + chars.min(limit),
-                    text,
-                    fg,
-                    bg,
-                    bold: cell.flags.intersects(Flags::BOLD | Flags::BOLD_ITALIC),
-                    italic: cell.flags.intersects(Flags::ITALIC | Flags::BOLD_ITALIC),
-                    underline: cell
-                        .flags
-                        .intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE),
-                    wide_spacer: spacer,
-                });
-                chars += cell_chars;
-            }
-            line_offset += limit + 1;
-            lines.push(row_cells);
-        }
-
-        let cursor = if scroll == 0 {
-            let point = self.term.grid().cursor.point;
-            // Cursor row is relative to the visible screen (0 at top).
-            let row = point.line.0;
-            if (0..rows as i32).contains(&row) {
-                Some(CursorPos {
-                    col: point.column.0,
-                    row: row as usize,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        Snapshot {
-            lines,
-            cursor,
-            cols,
-            rows,
-            history_size: history,
-            scroll_offset: scroll,
-        }
-    }
-}
-
-impl TerminalEngine for TerminalState {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent> {
-        TerminalState::feed(self, bytes)
-    }
-    fn resize(&mut self, cols: u16, rows: u16) {
-        TerminalState::resize(self, cols, rows)
-    }
-    fn columns(&self) -> usize {
-        TerminalState::columns(self)
-    }
-    fn rows(&self) -> usize {
-        TerminalState::rows(self)
-    }
-    fn history_size(&self) -> usize {
-        TerminalState::history_size(self)
-    }
-    fn total_lines(&self) -> usize {
-        TerminalState::total_lines(self)
-    }
-    fn total_chars(&self) -> usize {
-        TerminalState::total_chars(self)
-    }
-    fn snapshot(&self, scroll_offset: usize) -> Snapshot {
-        TerminalState::snapshot(self, scroll_offset)
-    }
-    fn all_text(&self) -> String {
-        TerminalState::all_text(self)
-    }
-    fn line_text(&self, abs_line: usize) -> String {
-        TerminalState::line_text(self, abs_line)
-    }
-    fn line_char_len(&self, abs_line: usize) -> usize {
-        TerminalState::line_char_len(self, abs_line)
-    }
-    fn char_offset(&self, abs_line: usize, col: usize) -> usize {
-        TerminalState::char_offset(self, abs_line, col)
-    }
-    fn position_of_offset(&self, offset: usize) -> (usize, usize) {
-        TerminalState::position_of_offset(self, offset)
-    }
-    fn caret_offset(&self) -> u32 {
-        TerminalState::caret_offset(self)
-    }
-    fn bracketed_paste(&self) -> bool {
-        TerminalState::bracketed_paste(self)
-    }
+    new_pibble_engine(cols, rows, scrollback)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn state() -> TerminalState {
-        TerminalState::new(8, 3, 100)
+    fn state() -> Box<dyn TerminalEngine> {
+        new_pibble_engine(8, 3, 100)
     }
 
     #[test]
@@ -778,7 +321,7 @@ mod tests {
 
     #[test]
     fn scrollback_is_capped() {
-        let mut t = TerminalState::new(80, 24, 50);
+        let mut t = new_pibble_engine(80, 24, 50);
         for i in 0..200 {
             t.feed(format!("line{i}\r\n").as_bytes());
         }
@@ -787,7 +330,7 @@ mod tests {
 
     #[test]
     fn wide_and_combining_chars() {
-        let mut t = TerminalState::new(30, 3, 10);
+        let mut t = new_pibble_engine(30, 3, 10);
         t.feed("界 e\u{301} 😀".as_bytes());
         let text = t.all_text();
         assert!(text.contains('界'));

@@ -5,10 +5,10 @@
 //! `Handler` surface (see `docs/engine-replacement-assessment.md` §6).
 //!
 //! This engine deliberately mirrors the *observable* semantics of the
-//! alacritty-backed engine (differential-tested in
-//! `tests/engine_differential.rs`), with two intentional divergences:
+//! previous alacritty-backed engine (golden-tested in
+//! `tests/engine_golden.rs`), with two intentional divergences:
 //! DA2 identifies as Pibble, and colour-query replies are emitted as
-//! `PtyWrite` events directly (the alacritty engine surfaces them as
+//! `PtyWrite` events directly (the previous engine surfaced them as
 //! widget-facing `ColorRequest` events; our widget drops both today).
 //!
 //! It knows nothing about GTK, Pango, AT-SPI or PTYs. Side effects leave
@@ -124,6 +124,9 @@ struct Buffer {
     /// History (front) followed by screen rows; screen is the last `rows`.
     lines: VecDeque<LineBuf>,
     cap_extra: usize, // scrollback capacity beyond the screen
+    /// DECSC saved cursor — per buffer, like upstream's
+    /// `grid.saved_cursor` (it travels with the buffer on alt swaps).
+    saved_cursor: Option<SavedCursor>,
 }
 
 impl Buffer {
@@ -133,6 +136,23 @@ impl Buffer {
                 .map(|_| LineBuf::blank(cols, &Pen::default()))
                 .collect(),
             cap_extra,
+            saved_cursor: Some(SavedCursor {
+                row: 0,
+                col: 0,
+                pen_fg: VtColor::Named(DefaultNamed::Foreground),
+                pen_bg: VtColor::Named(DefaultNamed::Background),
+                bold: false,
+                dim: false,
+                italic: false,
+                underline: false,
+                blink: false,
+                inverse: false,
+                hidden: false,
+                strike: false,
+                origin: false,
+                autowrap: true,
+                active_charset: CharsetIndex::G0,
+            }),
         }
     }
     fn history_len(&self, rows: usize) -> usize {
@@ -185,7 +205,6 @@ pub struct PibbleEngine {
     tabs: Vec<bool>,
     charsets: [StandardCharset; 4],
     active_charset: CharsetIndex,
-    saved_cursor: Option<SavedCursor>,
     last_printed: Option<(usize, usize)>, // (abs line, col)
     title: Option<String>,
     title_stack: Vec<Option<String>>,
@@ -226,7 +245,6 @@ impl PibbleEngine {
             tabs: default_tabs(cols),
             charsets: [StandardCharset::Ascii; 4],
             active_charset: CharsetIndex::G0,
-            saved_cursor: None,
             last_printed: None,
             title: None,
             title_stack: Vec::new(),
@@ -506,7 +524,7 @@ impl PibbleEngine {
     }
 
     fn save_cursor(&mut self) {
-        self.saved_cursor = Some(SavedCursor {
+        let saved = SavedCursor {
             row: self.cursor_row,
             col: self.cursor_col,
             pen_fg: self.pen.fg,
@@ -522,11 +540,12 @@ impl PibbleEngine {
             origin: self.origin,
             autowrap: self.autowrap,
             active_charset: self.active_charset,
-        });
+        };
+        self.buf_mut().saved_cursor = Some(saved);
     }
 
     fn restore_cursor(&mut self) {
-        if let Some(s) = self.saved_cursor {
+        if let Some(s) = self.buf().saved_cursor {
             self.cursor_row = self.clamp_row_screen(s.row as i32);
             self.cursor_col = s.col.min(self.cols - 1);
             self.pen.fg = s.pen_fg;
@@ -689,7 +708,7 @@ impl PibbleEngine {
         self.events.push(EngineEvent::PtyWrite(bytes));
     }
 
-    // ---- projections (mirrors TerminalState algorithms on our grid) ----
+    // ---- projections (text/offset algorithms on our grid) ----
 
     fn cell_text(cell: &Cell) -> String {
         let mut s = String::with_capacity(4);
@@ -785,7 +804,7 @@ impl PibbleEngine {
         };
         buf.lines = lines;
         // Inactive buffer: simple truncate/pad (its content is parked;
-        // alacritty trims/pads both grids — approximate for the hidden one).
+        // (The previous engine trimmed/padded both grids; approximate here.)
         {
             let inactive = if self.on_alt {
                 &mut self.main
@@ -1000,8 +1019,14 @@ fn reflow(
                 remaining -= seg_w;
             }
             if !placed {
+                // Cursor sits beyond the trimmed content (in blank tail
+                // space, possibly a fully blank line): preserve its width
+                // offset into the tail of the last segment instead of
+                // clamping to the content end.
                 new_cursor_abs = logical_start + last;
-                new_cursor_col = seg_widths[last].min(new_cols.saturating_sub(1));
+                let total_content_w: usize = seg_widths.iter().sum();
+                let excess = cursor_width_offset.saturating_sub(total_content_w);
+                new_cursor_col = (seg_widths[last] + excess).min(new_cols.saturating_sub(1));
             }
         }
         for (sidx, mut seg) in segments.into_iter().enumerate() {
@@ -1435,7 +1460,7 @@ impl Handler for PibbleEngine {
 
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
         // vte passes the raw 1-based CSI params; bottom=None means last line.
-        // (Matches alacritty: start=top-1, end=bottom as an exclusive range.)
+        // (Matches the previous engine: start=top-1, end=bottom exclusive.)
         let bottom_raw = bottom.unwrap_or(self.rows);
         if top >= bottom_raw || top == 0 {
             return;
@@ -1520,8 +1545,8 @@ impl Handler for PibbleEngine {
     fn identify_terminal(&mut self, intermediate: Option<char>) {
         match intermediate {
             None => self.reply(b"\x1b[?6c".to_vec()),
-            // Intentional divergence from the alacritty oracle (which
-            // reports its own version): Pibble identifies as itself.
+            // Intentional divergence from the previous engine (which
+            // reported its own version): Pibble identifies as itself.
             Some('>') => self.reply(b"\x1b[>0;100;1c".to_vec()),
             _ => {}
         }
@@ -1704,7 +1729,7 @@ impl TerminalEngine for PibbleEngine {
                     text,
                     fg,
                     bg,
-                    // Parity with the alacritty-backed snapshot, whose
+                    // Parity with the previous engine's snapshot, whose
                     // BOLD|BOLD_ITALIC / ITALIC|BOLD_ITALIC flag tests
                     // overlap: either bit reports both bold and italic.
                     bold: cell.bold || cell.italic,
@@ -1802,5 +1827,8 @@ impl TerminalEngine for PibbleEngine {
     }
     fn bracketed_paste(&self) -> bool {
         self.bracketed_paste
+    }
+    fn cursor_abs(&self) -> (usize, usize) {
+        PibbleEngine::cursor_abs(self)
     }
 }
