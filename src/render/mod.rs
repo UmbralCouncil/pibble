@@ -162,8 +162,8 @@ fn rgba(c: Rgb) -> gdk::RGBA {
     gdk::RGBA::new(r, g, b, 1.0)
 }
 
-const SELECTION_BG: Rgb = Rgb(0x4c, 0x5e, 0x7a);
-const SELECTION_FG: Rgb = Rgb(0xec, 0xef, 0xf4);
+const SELECTION_BG: Rgb = Rgb(0x52, 0x41, 0x78);
+const SELECTION_FG: Rgb = crate::terminal::DEFAULT_FG;
 
 /// Paint a snapshot into `snapshot`. `selection` is a char-offset range
 /// `(start, end)`; `exited` draws a one-line notice in the last row.
@@ -252,7 +252,7 @@ pub fn paint(
         layout.set_font_description(Some(font));
         gtk_snapshot.save();
         gtk_snapshot.translate(&graphene::Point::new(4.0, y as f32));
-        gtk_snapshot.append_layout(&layout, &rgba(Rgb(0x1e, 0x24, 0x30)));
+        gtk_snapshot.append_layout(&layout, &rgba(DEFAULT_BG));
         gtk_snapshot.restore();
     }
 }

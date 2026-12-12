@@ -54,7 +54,29 @@ fn padded(term: &TerminalWidget) -> gtk4::Box {
     b.set_margin_top(6);
     b.set_margin_bottom(6);
     b.append(term);
+    // Clicks on the card margin focus the terminal inside (the widget's
+    // own click gesture only fires inside its allocation).
+    let click = gtk4::GestureClick::new();
+    let weak = term.downgrade();
+    click.connect_pressed(move |_, _, _, _| {
+        if let Some(t) = weak.upgrade() {
+            t.grab_focus();
+        }
+    });
+    b.add_controller(click);
     b
+}
+
+/// Focus a terminal once layout settles: `grab_focus()` on a widget that
+/// was just (re)inserted but not yet realized silently does nothing,
+/// leaving keyboard input with no target after split/unsplit.
+fn focus_deferred(term: &TerminalWidget) {
+    let weak = term.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(t) = weak.upgrade() {
+            t.grab_focus();
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -160,7 +182,7 @@ impl Workspace {
         }
         primary.start();
         self.notebook.set_current_page(Some(page));
-        primary.grab_focus();
+        focus_deferred(&primary);
         self.save_workspace();
     }
 
@@ -217,7 +239,7 @@ impl Workspace {
                 tab.split = None;
                 tab.paned = None;
             }
-            primary.grab_focus();
+            focus_deferred(&primary);
         } else {
             let second = self.make_terminal();
             let paned = gtk4::Paned::new(orientation);
@@ -238,7 +260,7 @@ impl Workspace {
                 tab.paned = Some(paned);
             }
             second.start();
-            primary.grab_focus();
+            focus_deferred(&primary);
         }
         self.save_workspace();
     }
@@ -361,32 +383,28 @@ fn build_window(app: &gtk4::Application, config: &Config) {
     let window = gtk4::ApplicationWindow::new(app);
     window.set_title(Some("Pibble"));
 
-    // Visual theme (Phase 4.1 polish): Nord-inspired dark chrome matching
-    // the terminal palette (#1e2430 bg / #d8dee9 fg / #88c0d0 accent).
-    {
-        let css = gtk4::CssProvider::new();
-        css.load_from_string(
-            "window { background: #11161f; } \
-             headerbar { background: #161d29; color: #d8dee9; border: none; } \
-             headerbar button { background: #232c3d; color: #d8dee9; border: 1px solid #323e55; border-radius: 8px; padding: 5px 12px; } \
-             headerbar button:hover { background: #2e3a52; } \
-             notebook > header { background: #141a24; padding: 4px 6px 0 6px; } \
-             notebook tab { background: transparent; color: #8b98ad; border-radius: 8px 8px 0 0; padding: 6px 14px; margin: 2px 2px 0 2px; } \
-             notebook tab:hover { color: #d8dee9; background: #1b2334; } \
-             notebook tab:selected { background: #232c3d; color: #eceff4; box-shadow: inset 0 -2px #88c0d0; } \
-             notebook tab button { padding: 2px; min-width: 14px; min-height: 14px; border-radius: 6px; } \
-             .pibble-terminal { border-radius: 10px; } \
-             popover contents { background: #1a2231; border-radius: 12px; } \
-             popover list { background: transparent; } \
-             popover list row:selected { background: #2e3a52; border-radius: 8px; }",
-        );
-        if let Some(display) = gtk4::gdk::Display::default() {
-            gtk4::style_context_add_provider_for_display(&display, &css, 800);
-        }
-    }
+    window.add_css_class("pibble");
+    window.set_icon_name(Some(APP_ID));
+    let css = gtk4::CssProvider::new();
+    css.load_from_string(include_str!("theme.css"));
+    gtk4::style_context_add_provider_for_display(
+        &gtk4::prelude::WidgetExt::display(&window),
+        &css,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
 
     let header = gtk4::HeaderBar::new();
-    header.set_title_widget(Some(&gtk4::Label::new(Some("Pibble"))));
+    let brand = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    brand.add_css_class("brand");
+    let icon_bytes = glib::Bytes::from_static(include_bytes!("../../assets/org.pibble.Pibble.png"));
+    if let Ok(icon) = gtk4::gdk::Texture::from_bytes(&icon_bytes) {
+        let image = gtk4::Image::from_paintable(Some(&icon));
+        image.set_pixel_size(40);
+        image.set_accessible_role(gtk4::AccessibleRole::Presentation);
+        brand.append(&image);
+    }
+    brand.append(&gtk4::Label::new(Some("Pibble")));
+    header.set_title_widget(Some(&brand));
     window.set_titlebar(Some(&header));
 
     let new_btn = gtk4::Button::with_label("+ Tab");
@@ -410,6 +428,7 @@ fn build_window(app: &gtk4::Application, config: &Config) {
     let next_btn = gtk4::Button::with_label("Next");
     let close_btn = gtk4::Button::with_label("Close");
     let search_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    search_bar.add_css_class("terminal-search");
     search_bar.append(&search_entry);
     search_bar.append(&prev_btn);
     search_bar.append(&next_btn);

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Pibble
+Comment=Accessibility-first terminal emulator
+Exec=pibble
+Icon=org.pibble.Pibble
+Terminal=false
+Categories=System;TerminalEmulator;

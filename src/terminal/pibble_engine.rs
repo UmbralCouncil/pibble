@@ -288,13 +288,9 @@ impl PibbleEngine {
         offset
     }
 
-    fn record_semantic_marker(&mut self, osc: &[u8]) {
-        // osc = ESC ] 133 ; X [ ; params ] (BEL | ESC \)
-        let body_end = osc.iter().rposition(|&b| b == 0x07).unwrap_or(osc.len());
-        let body = &osc[3..body_end.min(osc.len())];
-        let text = String::from_utf8_lossy(body);
+    fn record_semantic_marker(&mut self, payload: &[u8]) {
+        let text = String::from_utf8_lossy(payload);
         let mut parts = text.split(';');
-        let _code = parts.next();
         let Some(kind_s) = parts.next() else { return };
         let (kind, exit_code) = match kind_s {
             "A" => (SemanticKind::PromptStart, None),
@@ -1757,8 +1753,10 @@ impl TerminalEngine for PibbleEngine {
                         self.advance_parser(&data[pos..start]);
                     }
                     match find_osc_terminator(&data[start..]) {
-                        Some((_term_at, after)) => {
-                            self.record_semantic_marker(&data[start..start + after]);
+                        Some((term_at, after)) => {
+                            self.record_semantic_marker(
+                                &data[start + OSC133_PREFIX.len()..start + term_at],
+                            );
                             pos = start + after;
                             if pos >= data.len() {
                                 break;
@@ -1958,9 +1956,9 @@ impl TerminalEngine for PibbleEngine {
     }
 }
 
-/// Find the start of an `ESC ] 133 ;` sequence in `hay`.
 const OSC133_PREFIX: &[u8] = b"\x1b]133;";
 
+/// Find the start of an `ESC ] 133 ;` sequence in `hay`.
 fn find_osc133(hay: &[u8]) -> Option<usize> {
     hay.windows(OSC133_PREFIX.len())
         .position(|window| window == OSC133_PREFIX)

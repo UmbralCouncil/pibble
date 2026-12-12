@@ -26,6 +26,10 @@
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [ pkg-config ];
           buildInputs = gtkInputs pkgs;
+          postInstall = ''
+            install -Dm644 assets/org.pibble.Pibble.desktop "$out/share/applications/org.pibble.Pibble.desktop"
+            install -Dm644 assets/org.pibble.Pibble.png "$out/share/pixmaps/org.pibble.Pibble.png"
+          '';
           meta.mainProgram = "pibble";
         };
 

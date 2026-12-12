@@ -28,10 +28,10 @@ impl Rgb {
     }
 }
 
-/// Default theme (Phase 1; theming is a later milestone).
-pub const DEFAULT_FG: Rgb = Rgb(0xd8, 0xde, 0xe9);
-pub const DEFAULT_BG: Rgb = Rgb(0x1e, 0x24, 0x30);
-pub const CURSOR_COLOR: Rgb = Rgb(0xd8, 0xde, 0xe9);
+/// Default terminal colors, coordinated with the GTK theme.
+pub const DEFAULT_FG: Rgb = Rgb(0xed, 0xf0, 0xf8);
+pub const DEFAULT_BG: Rgb = Rgb(0x0d, 0x10, 0x17);
+pub const CURSOR_COLOR: Rgb = Rgb(0xb7, 0xa0, 0xff);
 
 const NAMED: [Rgb; 16] = [
     Rgb(0x2e, 0x34, 0x40), // Black
@@ -54,7 +54,8 @@ const NAMED: [Rgb; 16] = [
 
 fn resolve_named(named: NamedColor) -> Rgb {
     match named {
-        NamedColor::Foreground | NamedColor::Cursor => DEFAULT_FG,
+        NamedColor::Foreground => DEFAULT_FG,
+        NamedColor::Cursor => CURSOR_COLOR,
         NamedColor::Background => DEFAULT_BG,
         NamedColor::Black => NAMED[0],
         NamedColor::Red => NAMED[1],
