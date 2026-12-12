@@ -33,6 +33,12 @@ and in the vendored files before landing.
 
 - libc — MIT License OR Apache License 2.0.
 
+- unicode-width (direct dependency since Phase 2) — MIT License OR
+  Apache License 2.0.
+
+- base64 (direct dependency since Phase 2) — MIT License OR
+  Apache License 2.0.
+
 Full transitive dependency licences are enumerated by `cargo about`
 and by the licence texts shipped with each crate; run
 `cargo metadata --format-version 1` for the locked set in Cargo.lock.

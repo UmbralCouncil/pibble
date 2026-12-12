@@ -11,7 +11,7 @@ use crate::app::keys::{translate, KeyAction};
 use crate::config::Config;
 use crate::pty::{Session, SessionEvent};
 use crate::render;
-use crate::terminal::{new_alacritty_engine, EngineEvent, TerminalEngine};
+use crate::terminal::{new_engine, EngineEvent, TerminalEngine};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -72,7 +72,7 @@ pub mod imp {
     impl TerminalWidgetImp {
         pub(super) fn configure(&self, config: Config) {
             let mut inner = self.inner.borrow_mut();
-            inner.term = new_alacritty_engine(config.columns, config.rows, config.scrollback);
+            inner.term = new_engine(config.columns, config.rows, config.scrollback);
             inner.font = pango::FontDescription::from_string(&config.font);
             inner.config = config;
             inner.scroll_offset = 0;
@@ -407,7 +407,7 @@ pub mod imp {
             TerminalWidgetImp {
                 inner: RefCell::new(Inner {
                     config: Config::default(),
-                    term: new_alacritty_engine(80, 24, 20_000),
+                    term: new_engine(80, 24, 20_000),
                     session: None,
                     scroll_offset: 0,
                     selection: None,

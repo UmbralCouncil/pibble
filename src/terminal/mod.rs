@@ -342,6 +342,22 @@ pub fn new_alacritty_engine(cols: u16, rows: u16, scrollback: usize) -> Box<dyn 
     Box::new(TerminalState::new(cols, rows, scrollback))
 }
 
+pub mod pibble_engine;
+
+/// Construct the Pibble-owned engine (Phase 2) as a trait object.
+pub fn new_pibble_engine(cols: u16, rows: u16, scrollback: usize) -> Box<dyn TerminalEngine> {
+    Box::new(pibble_engine::PibbleEngine::new(cols, rows, scrollback))
+}
+
+/// Select the engine by `PIBBLE_ENGINE` env (`pibble` or `alacritty`,
+/// default alacritty until the Phase 2 parity gates pass).
+pub fn new_engine(cols: u16, rows: u16, scrollback: usize) -> Box<dyn TerminalEngine> {
+    match std::env::var("PIBBLE_ENGINE").ok().as_deref() {
+        Some("pibble") => new_pibble_engine(cols, rows, scrollback),
+        _ => new_alacritty_engine(cols, rows, scrollback),
+    }
+}
+
 /// Logical terminal state. The single owner of the `Term` grid.
 pub struct TerminalState {
     term: Term<CollectingListener>,

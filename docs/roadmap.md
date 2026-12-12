@@ -38,7 +38,7 @@ Remaining to close 1.1:
 
 Exit gate: full suite + clippy/fmt + `nix build` green; bench numbers recorded.
 
-## Phase 2 — Pibble terminal engine (next)
+## Phase 2 — Pibble terminal engine (in progress: Stages 0–2 done, gates remain — see `phase-2.md`)
 
 Replace `alacritty_terminal` with a Pibble-owned engine behind the
 `TerminalEngine` trait (Stage 1 seam), per

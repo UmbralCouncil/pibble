@@ -664,9 +664,12 @@ name = "pibble"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64",
  "gtk4",
  "libc",
  "portable-pty",
+ "unicode-width",
+ "vte",
 ]
 
 [[package]]
