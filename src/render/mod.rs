@@ -8,6 +8,7 @@
 //! Unicode-heavy rows, so caching will matter before it is premature here).
 
 pub mod atlas;
+pub mod gpu;
 
 use crate::terminal::{CellSnap, Rgb, Snapshot, DEFAULT_BG};
 use gtk4::prelude::*;

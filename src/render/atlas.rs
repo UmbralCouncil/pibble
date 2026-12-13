@@ -47,6 +47,9 @@ pub struct Slot {
     /// Ink extents origin relative to the layout position, in device px.
     pub bearing_x: i32,
     pub bearing_y: i32,
+    /// True if the rasterized glyph carries color (emoji/color fonts):
+    /// the shader must sample it straight instead of tinting by fg.
+    pub color: bool,
 }
 
 struct Page {
@@ -107,7 +110,8 @@ impl GlyphAtlas {
         if let Some(slot) = self.slots.get(key) {
             return Some(*slot);
         }
-        let (img, bearing_x, bearing_y) = rasterize_layout(layout);
+        let (mut img, bearing_x, bearing_y) = rasterize_layout(layout);
+        let color = surface_is_colorful(&mut img);
         let w = img.width();
         let h = img.height();
         if w <= 0 || h <= 0 {
@@ -134,6 +138,7 @@ impl GlyphAtlas {
                     h,
                     bearing_x,
                     bearing_y,
+                    color,
                 },
                 None => {
                     if self.pages.len() >= MAX_PAGES {
@@ -149,6 +154,7 @@ impl GlyphAtlas {
                             h,
                             bearing_x,
                             bearing_y,
+                            color,
                         };
                     }
                     self.pages.push(Page::new());
@@ -174,6 +180,18 @@ impl GlyphAtlas {
     pub fn clear(&mut self) {
         self.pages.clear();
         self.slots.clear();
+    }
+}
+
+/// True if any mostly-opaque pixel has unequal color channels (i.e. the
+/// glyph came from a color font rather than the white we drew with).
+/// Cairo ARGB32 memory order on little-endian targets is B,G,R,A.
+fn surface_is_colorful(surface: &mut cairo::ImageSurface) -> bool {
+    match surface.data() {
+        Ok(data) => data
+            .chunks_exact(4)
+            .any(|px| px[3] > 10 && (px[0] != px[1] || px[1] != px[2])),
+        Err(_) => false,
     }
 }
 

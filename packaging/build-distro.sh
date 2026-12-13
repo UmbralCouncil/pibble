@@ -99,17 +99,25 @@ build_arch() {
           echo "ALARM tarball suspiciously small ($size bytes); upstream may be stale/unavailable" >&2
           exit 1
         fi
-        docker import "$tmp_tarball" "$image"
+        docker import --platform linux/arm64 "$tmp_tarball" "$image"
         rm -f "$tmp_tarball"
       fi
       ;;
   esac
   docker run --rm --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e CARGO_BUILD_JOBS="$(nproc)" ${PLATFORM:+--platform "$PLATFORM"} -e VERSION="$VERSION" -v "$PWD:/src" -v "$tarball:/tmp/pibble.tar.gz:ro" -v "$OUT/arch:/out" -v pibble-cargo-cache:/home/builder/.cargo "$image" sh -c '
     set -eu
-    sed -i "1i Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
-    pacman -Syu --noconfirm --needed base-devel cargo gtk4 pango cairo \
+    case "$(uname -m)" in
+      x86_64) sed -i "1i Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch" /etc/pacman.d/mirrorlist ;;
+      # The ALARM main mirror redirects package files through an https->http
+      # downgrade chain that pacman fails on (404); go straight to a
+      # regional mirror that serves files directly.
+      *) sed -i "1i Server = https://mi.us.mirror.archlinuxarm.org/\$arch/\$repo" /etc/pacman.d/mirrorlist ;;
+    esac
+    pacman-key --init >/dev/null 2>&1 || true
+    pacman-key --populate archlinuxarm >/dev/null 2>&1 || true
+    pacman -Syu --disable-sandbox --noconfirm --needed base-devel cargo gtk4 pango cairo \
       gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme tmux >/dev/null 2>&1 \
-      || pacman -Syu --noconfirm --needed base-devel cargo gtk4 pango cairo \
+      || pacman -Syu --disable-sandbox --noconfirm --needed base-devel cargo gtk4 pango cairo \
       gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme tmux >/dev/null
     useradd -m builder
     chown -R builder:builder /home/builder/.cargo 2>/dev/null || true

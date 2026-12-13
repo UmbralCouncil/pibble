@@ -42,6 +42,7 @@ struct Inner {
     exited: bool,
     text_cache: Option<String>,
     layout_cache: render::LayoutCache,
+    gpu: Option<render::gpu::GpuRenderer>,
     command_blocks: CommandBlocks,
     blink_on: bool,
     last_pointer: (f64, f64),
@@ -996,6 +997,7 @@ pub mod imp {
                     exited: false,
                     text_cache: None,
                     layout_cache: render::LayoutCache::default(),
+                    gpu: None,
                     command_blocks: CommandBlocks::new(),
                     blink_on: true,
                     last_pointer: (0.0, 0.0),
@@ -1388,23 +1390,48 @@ pub mod imp {
                 )
             };
             let use_cache = std::env::var_os("PIBBLE_NO_LAYOUT_CACHE").is_none();
+            let gpu_enabled = std::env::var_os("PIBBLE_RENDERER").is_some_and(|v| v == "gpu");
+            let widget_obj = obj_upcast(self);
             let mut inner = self.inner.borrow_mut();
             let damaged = inner.record_presented(&snap);
             if debug_enabled() {
                 eprintln!("[pibble] damaged rows: {damaged:?}");
             }
-            render::paint(
-                gtk_snapshot,
-                &obj_upcast(self),
-                &snap,
-                &font,
-                cell_w,
-                cell_h,
-                selection,
-                exited,
-                cursor_on,
-                use_cache.then_some(&mut inner.layout_cache),
-            );
+            let mut painted = false;
+            if gpu_enabled {
+                let crate::app::terminal_widget::Inner { gpu: gpu_field, layout_cache, .. } =
+                    &mut *inner;
+                let gpu = gpu_field.get_or_insert_with(Default::default);
+                let cache = use_cache.then_some(layout_cache);
+                painted = gpu.paint(
+                    gtk_snapshot,
+                    &widget_obj,
+                    &snap,
+                    &font,
+                    cell_w,
+                    cell_h,
+                    selection,
+                    cursor_on,
+                    cache,
+                );
+                if !painted && debug_enabled() {
+                    eprintln!("[pibble] gpu paint fell back to GSK");
+                }
+            }
+            if !painted {
+                render::paint(
+                    gtk_snapshot,
+                    &widget_obj,
+                    &snap,
+                    &font,
+                    cell_w,
+                    cell_h,
+                    selection,
+                    exited,
+                    cursor_on,
+                    use_cache.then_some(&mut inner.layout_cache),
+                );
+            }
         }
 
         fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {

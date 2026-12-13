@@ -57,7 +57,40 @@ clean_target_artifacts() {
   esac
 }
 
+# --- Build cache -----------------------------------------------------------
+# A target is skipped when its stamp matches the current source-tree
+# content hash AND its artifact still exists. The hash covers every
+# tracked + untracked-but-not-ignored file (via git ls-files), so any
+# source edit invalidates all stamps; a pure rerun (e.g. after one
+# target failed on network) reuses everything already built.
+VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+input_hash() {
+  git ls-files -co --exclude-standard -z 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum | awk '{print $1}'
+}
+INPUT_HASH=$(input_hash)
+STAMP_DIR="$OUT/.stamps"
+
+target_cached() {
+  [ -n "$INPUT_HASH" ] || return 1
+  [ "$(cat "$STAMP_DIR/$1.stamp" 2>/dev/null)" = "$INPUT_HASH" ] || return 1
+  case "$1" in
+    nix-x86_64)    [ -e "$OUT/nix-x86_64" ] ;;
+    nix-aarch64)   [ -e "$OUT/nix-aarch64" ] ;;
+    debian-amd64)  [ -f "$OUT/debian/pibble_${VERSION}_amd64.deb" ] ;;
+    debian-arm64)  [ -f "$OUT/debian/pibble_${VERSION}_arm64.deb" ] ;;
+    fedora-amd64)  set -- "$OUT"/fedora/pibble-"$VERSION"-*.x86_64.rpm; [ -f "$1" ] ;;
+    fedora-arm64)  set -- "$OUT"/fedora/pibble-"$VERSION"-*.aarch64.rpm; [ -f "$1" ] ;;
+    arch-amd64)    set -- "$OUT"/arch/pibble-"$VERSION"-*-x86_64.pkg.tar.zst; [ -f "$1" ] ;;
+    arch-arm64)    set -- "$OUT"/arch/pibble-"$VERSION"-*-aarch64.pkg.tar.*; [ -f "$1" ] ;;
+    *)             return 1 ;;
+  esac
+}
+
 run_target() {
+  if target_cached "$1"; then
+    echo "=== skip $1 (already built for this source hash) ==="
+    return 0
+  fi
   clean_target_artifacts "$1"
   echo "=== building $1 ==="
   case "$1" in
@@ -78,6 +111,10 @@ run_target() {
   if [ "$_status" -ne 0 ]; then
     echo "=== FAILED $1 (exit $_status) ===" >&2
     return "$_status"
+  fi
+  if [ -n "$INPUT_HASH" ]; then
+    mkdir -p "$STAMP_DIR"
+    printf '%s\n' "$INPUT_HASH" > "$STAMP_DIR/$1.stamp"
   fi
   echo "=== done $1 ==="
 }
