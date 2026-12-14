@@ -8,10 +8,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-# Container egress proxy (host mm-tun0 drops large transfers; the LAN
-# proxy at 192.168.49.1:8228 serves http/https/socks5h reliably).
-PROXY=${PIBBLE_PROXY:-http://192.168.49.1:8228}
-export http_proxy="$PROXY" https_proxy="$PROXY" HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY"
+# An explicitly configured proxy overrides the caller's network settings.
+if [ "${PIBBLE_PROXY+x}" = x ]; then
+  export http_proxy="$PIBBLE_PROXY" https_proxy="$PIBBLE_PROXY"
+  export HTTP_PROXY="$PIBBLE_PROXY" HTTPS_PROXY="$PIBBLE_PROXY"
+fi
 OUT="$PWD/dist"
 mkdir -p "$OUT"
 
