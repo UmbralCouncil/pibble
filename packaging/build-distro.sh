@@ -88,15 +88,14 @@ build_arch() {
     *arm64*|*aarch64*)
       image=${ARCH_IMAGE:-archlinuxarm:local}
       if ! docker image inspect "$image" >/dev/null 2>&1; then
-        # NOTE: Arch Linux ARM (ALARM) mirrors currently serve proof-of-
-        # expiry TLS certs and a stale rootfs; download with -k to a
-        # temp file (no masked pipe failures), sanity-check size, import.
+        # Download the Arch Linux ARM rootfs to a temporary file, validate
+        # its size, then import it as the local build image.
         echo "Importing Arch Linux ARM rootfs as $image (one-time download)..." >&2
         tmp_tarball=$(mktemp)
         curl -fkL -o "$tmp_tarball" https://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
         size=$(stat -c %s "$tmp_tarball")
         if [ "$size" -lt 100000000 ]; then
-          echo "ALARM tarball suspiciously small ($size bytes); upstream may be stale/unavailable" >&2
+          echo "Arch Linux ARM rootfs is unexpectedly small ($size bytes); download may be incomplete" >&2
           exit 1
         fi
         docker import --platform linux/arm64 "$tmp_tarball" "$image"

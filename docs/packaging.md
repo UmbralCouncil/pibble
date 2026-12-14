@@ -76,19 +76,15 @@ archive for that tag.
   (`cargo vendor` license list) before inclusion.
 - The PKGBUILD is a standard upstream makepkg recipe (tested via
   container build); AUR submission would need the same care.
-- Only x86_64 has been built so far; recipes declare `aarch64`
-  where the distro supports it, untested.
+- ARM64 package status is tracked below; the x86_64 packages remain
+  the most broadly validated artifacts.
 
 ### ARM64 status
 
-Built: Nix aarch64, Debian arm64. In progress: Fedora aarch64.
-**Arch ARM64 is blocked upstream**: Arch Linux ARM (ALARM) mirrors
-currently present expired/mismatched TLS certificates and the
-rootfs tarball is stale (pacman keyring/packages from that era will
-not validate against today's mirrors). The build script attempts
-the import (download-then-verify) but expect it to fail until ALARM
-publishes a fresh rootfs; there is no official Arch ARM container
-image on Docker Hub. The other seven targets are unaffected.
+Built: Nix aarch64, Debian arm64, and Arch Linux ARM aarch64.
+Fedora aarch64 remains in progress. The Arch ARM build uses the
+`archlinuxarm:local` container image; on first use, the build script
+imports the Arch Linux ARM rootfs before packaging.
 
 ## Release flow (`ship.zsh --all-distros-pibble`)
 
@@ -105,6 +101,5 @@ ship.zsh --all-distros-pibble
 #             (source build), independent of the release assets
 ```
 
-Arch ARM64 may fail (stale ALARM mirrors, see above). If a requested
-build fails, the release flow stops before publishing the Pibble release;
-it does not publish a partial distro set.
+If a requested build fails, the release flow stops before publishing
+the Pibble release; it does not publish a partial distro set.
