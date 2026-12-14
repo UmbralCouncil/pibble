@@ -118,12 +118,19 @@ pub mod imp {
         pub(super) fn active_task_name(&self) -> Option<String> {
             let inner = self.inner.borrow();
             let session = inner.session.as_ref()?;
-            if session.has_exited() { return None; }
+            if session.has_exited() {
+                return None;
+            }
             let name = session.foreground_comm()?;
             let base = name.rsplit('/').next().unwrap_or(&name);
-            if matches!(base, "bash" | "zsh" | "fish" | "sh" | "dash" | "tmux" | "-bash" | "-zsh" | "-fish") {
+            if matches!(
+                base,
+                "bash" | "zsh" | "fish" | "sh" | "dash" | "tmux" | "-bash" | "-zsh" | "-fish"
+            ) {
                 None
-            } else { Some(name) }
+            } else {
+                Some(name)
+            }
         }
 
         pub(super) fn configure(&self, config: Config) {
@@ -1399,8 +1406,11 @@ pub mod imp {
             }
             let mut painted = false;
             if gpu_enabled {
-                let crate::app::terminal_widget::Inner { gpu: gpu_field, layout_cache, .. } =
-                    &mut *inner;
+                let crate::app::terminal_widget::Inner {
+                    gpu: gpu_field,
+                    layout_cache,
+                    ..
+                } = &mut *inner;
                 let gpu = gpu_field.get_or_insert_with(Default::default);
                 let cache = use_cache.then_some(layout_cache);
                 painted = gpu.paint(

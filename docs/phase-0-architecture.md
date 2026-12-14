@@ -1,6 +1,6 @@
 # Pibble: Phase 0 architecture assessment
 
-Status: proposed. Updated 2026-12-10. Isolated Phase 0.5 and 0.7 spikes exist; no application implementation has begun. See the [Phase 0.7 validation record](phase-0.7-validation.md).
+Status: proposed historical architecture. Updated 2026-12-13. The implementation has advanced beyond this proposal; current status is in [implementation-status](implementation-status.md).
 
 ## 1. Repository assessment
 
@@ -179,10 +179,4 @@ Phase 1 is not an excuse to defer accessibility design: milestone 0A is a prereq
 - Define a supported distribution and GTK version matrix, plus Nix packaging strategy.
 - Decide exact shell-hook activation policy and how remote hosts receive it.
 
-This document authorizes no foundational implementation. The next action after review is the focused Phase 0 spikes and decision records, then Phase 1 only after their gates pass and the architecture is approved.
-
-## Phase 0.7 architecture update
-
-Real Bash and Zsh PTY sessions now pass basic input/output, resize and child lifecycle tests through `portable-pty`, with their output fed into `alacritty_terminal::Term`. A 100,000-line parser run respected a 20,000-line scrollback cap. The proposed terminal adapter remains suitable, but job control, signals beyond child termination, and stable line identity still need tests. Fish was unavailable. [Detailed evidence](phase-0.7-validation.md)
-
-The custom GTK text widget worked with Orca in the existing Wayland session: focus, current-line speech, output-change events, an announced historical line, and focus into a second pane were observed in Orca's debug log. The history and pane actions were timed probe actions; full keyboard and selection review remain an acceptance gate. The original nested X11 failure was tied to its inaccessible AT-SPI registry. The rendering probe ran under Cairo, OpenGL and Vulkan, but supplied no presentation timestamps; its CPU snapshot and frame-clock paint intervals cannot establish GPU performance. Preserve the provisional stack and the pre-implementation decision gates.
+This document records the original decision gates. It no longer describes the repository's implementation status; use [implementation-status](implementation-status.md) and the current phase records for that.

@@ -338,6 +338,31 @@ pub trait TerminalEngine {
     }
 }
 
+/// Encode a mouse report for applications that enabled mouse reporting
+/// (modes 1000/1002/1003; 1006 = SGR encoding).
+/// `button` is the protocol button code (0 left, 1 middle, 2 right,
+/// 64 wheel-up, 65 wheel-down) — motion adds 32. `col`/`row` are
+/// 1-based cell coordinates, clamped to the encodable range.
+pub fn mouse_report(button: u32, col: i32, row: i32, sgr: bool, release: bool) -> Vec<u8> {
+    let col = col.clamp(1, 223);
+    let row = row.clamp(1, 223);
+    if sgr {
+        let fin = if release && button < 64 { 'm' } else { 'M' };
+        format!("\x1b[<{};{};{}{}", button, col, row, fin).into_bytes()
+    } else {
+        // X10: release is encoded as button 3.
+        let code = if release && button < 64 { 3 } else { button };
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            (code + 32) as u8,
+            (col + 32) as u8,
+            (row + 32) as u8,
+        ]
+    }
+}
+
 pub mod pibble_engine;
 
 /// Construct the Pibble-owned engine as a trait object.

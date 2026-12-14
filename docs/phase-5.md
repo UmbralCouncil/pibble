@@ -1,7 +1,7 @@
 # Phase 5 — accessibility completion and remote capabilities (record)
 
 Date: 2026-12-12. Status: SSH transport implemented; Orca acceptance
-gate attempted in isolation and **not passed** (environment); braille
+gate attempted in isolation and later partially validated in Wayland; braille
 and remote-session persistence remain open by design/hardware.
 
 ## SSH transport (implemented)
@@ -19,7 +19,7 @@ process is gone. Keeping a remote session alive across disconnects
 requires a server-side mux (e.g. tmux/screen on the remote — which
 works over this transport today) or a future Pibble remote agent.
 
-## Orca acceptance attempt (isolated Xvfb, 2026-12-12)
+## Orca acceptance attempt (historical isolated Xvfb, 2026-12-12)
 
 Method: Xvfb + Openbox + `dbus-run-session`, Orca 51.1 with
 `--debug-file`, Pibble focused via xdotool, typed `echo orca-smoke`.
@@ -35,7 +35,7 @@ Findings from Orca's debug log:
   prompt title — the Stage 1 title pipeline demonstrably reaches Orca.
 - Orca **never established a locus of focus** in this nested Xvfb
   environment (81× `Locus of focus is None`, dead-object focus events).
-  This is the same nested-X11 focus failure recorded in Phase 0.7;
+  This is the same nested-X11 focus failure recorded in the historical validation;
   it is an environment limitation, not evidence about the widget on a
   real desktop session.
 - No speech dispatch of terminal content was observed in this run.
@@ -43,11 +43,12 @@ Findings from Orca's debug log:
   host Wayland session retrieving role `terminal`, label, full text
   (incl. live prompt), caret and selection from the real widget.
 
-**Gate status: NOT passed.** Required to close: a real-session Orca
-run (Wayland or X11 desktop) with a listener verifying spoken focus,
-line/word review, caret tracking, selection review, plus braille
-output on hardware (none available here). Until then, do not claim
-Orca compatibility.
+That isolated test did not pass because its AT-SPI registry/focus setup
+was not representative. A later Wayland-session run reached the
+terminal, spoke current and historical output, announced selection, and
+followed focus into a second pane. The full acceptance gate remains open
+until a human verifies the complete keyboard review workflow and braille
+output where available. Do not describe this as complete Orca support.
 
 ## Plugins
 

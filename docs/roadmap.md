@@ -89,7 +89,7 @@ The multiplexed workspace (our `pibble-mux` from the architecture doc):
 Exit gate: keyboard-only management of tabs/splits, restore-after-crash
 shows layout (not fake processes), Orca-navigable pane/tab controls.
 
-## Phase 5 — Accessibility completion and remote capabilities (SSH done; Orca gate attempted in isolation, not passed — see `phase-5.md`)
+## Phase 5 — Accessibility completion and remote capabilities (SSH done; Orca partially validated — see `phase-5.md`)
 
 - Full Orca acceptance matrix (architecture §6 gate): focus/caret/word/
   line review, selection review, braille, on Wayland and X11.
@@ -101,6 +101,13 @@ shows layout (not fake processes), Orca-navigable pane/tab controls.
 Exit gate: a tester with Orca completes the §6 acceptance workflow
 without visual inspection; remote session survives disconnect/reconnect
 by explicit design, not by accident.
+
+## Cross-platform frontend migration
+
+The GTK-independent frontend direction is documented in
+[Cross-platform UI and renderer plan](cross-platform-ui-renderer.md). It will
+be developed in parallel until the new AccessKit and renderer paths pass
+acceptance testing.
 
 ## Cross-phase rules
 

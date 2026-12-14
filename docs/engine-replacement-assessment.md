@@ -85,7 +85,7 @@ Delegated, in whole or part:
    substitution; G0/G1 locking shifts (SI/SO).
 6. **Unicode**: width table (wide/fullwidth = 2 cells + spacer invariant),
    combining/zero-width attachment to cells, ZWJ handling *as-is*
-   (stored in zerowidth; not cluster-joined — Phase 0.7 finding).
+   (stored in zerowidth; not cluster-joined in the current engine tests).
 7. **Device replies & side-effect events** — **currently dropped**:
    `Term` emits `Event::PtyWrite` (cursor-position report, DA1/DA2,
    DECRQM mode reports, colour replies, window-size replies),

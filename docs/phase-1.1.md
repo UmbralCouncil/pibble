@@ -68,7 +68,7 @@ Findings, stated plainly:
   is deferred to render time inside GSK, which Xvfb cannot measure, and
   at 80×24 both modes are frame-bound. The cache is kept (bounded,
   harmless) but **no speedup is claimed**. A real verdict needs a
-  presentation-timestamp-capable compositor (Phase 0.7 caveat stands).
+  presentation-timestamp-capable compositor (presentation timing remains open).
 - **Snapshot-after-feed at full 20k scrollback (≈27 ms release) is the
   real cost**, because `feed()` conservatively invalidates the
   line-length cache. Mitigation landed: generation-keyed line-length

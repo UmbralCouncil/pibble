@@ -182,7 +182,12 @@ pub fn translate_with_cursor_mode(
         // ESC DEL); encoded keys carry Alt inside the modifier number.
         let unencoded = matches!(
             key,
-            Key::Return | Key::KP_Enter | Key::BackSpace | Key::Tab | Key::ISO_Left_Tab | Key::Escape
+            Key::Return
+                | Key::KP_Enter
+                | Key::BackSpace
+                | Key::Tab
+                | Key::ISO_Left_Tab
+                | Key::Escape
         );
         return if modifier_param > 1 && !unencoded {
             Some(KeyAction::Input(bytes))
@@ -326,10 +331,7 @@ mod tests {
         let m = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
         assert_eq!(translate(Key::C, m), Some(KeyAction::CopySelection));
         assert_eq!(translate(Key::V, m), Some(KeyAction::PasteClipboard));
-        assert_eq!(
-            translate(Key::Insert, m),
-            Some(KeyAction::CopySelection)
-        );
+        assert_eq!(translate(Key::Insert, m), Some(KeyAction::CopySelection));
         // Other Ctrl+Shift+letters stay control bytes, not clipboard.
         assert_eq!(input(translate(Key::A, m).unwrap()), vec![1]);
     }
@@ -339,19 +341,10 @@ mod tests {
         let ctrl = ModifierType::CONTROL_MASK;
         let alt = ModifierType::ALT_MASK;
         let shift = ModifierType::SHIFT_MASK;
-        assert_eq!(
-            input(translate(Key::Left, ctrl).unwrap()),
-            b"\x1b[1;5D"
-        );
+        assert_eq!(input(translate(Key::Left, ctrl).unwrap()), b"\x1b[1;5D");
         assert_eq!(input(translate(Key::Up, alt).unwrap()), b"\x1b[1;3A");
-        assert_eq!(
-            input(translate(Key::Down, shift).unwrap()),
-            b"\x1b[1;2B"
-        );
-        assert_eq!(
-            input(translate(Key::Delete, ctrl).unwrap()),
-            b"\x1b[3;5~"
-        );
+        assert_eq!(input(translate(Key::Down, shift).unwrap()), b"\x1b[1;2B");
+        assert_eq!(input(translate(Key::Delete, ctrl).unwrap()), b"\x1b[3;5~");
         assert_eq!(input(translate(Key::F5, ctrl).unwrap()), b"\x1b[15;5~");
         assert_eq!(input(translate(Key::F1, alt).unwrap()), b"\x1b[1;3P");
         assert_eq!(
@@ -362,23 +355,12 @@ mod tests {
             input(translate(Key::Insert, ModifierType::empty()).unwrap()),
             b"\x1b[2~"
         );
-        assert_eq!(
-            input(translate(Key::BackSpace, ctrl).unwrap()),
-            b"\x08"
-        );
+        assert_eq!(input(translate(Key::BackSpace, ctrl).unwrap()), b"\x08");
         // Alt+BackSpace keeps the classic ESC DEL form.
-        assert_eq!(
-            input(translate(Key::BackSpace, alt).unwrap()),
-            b"\x1b\x7f"
-        );
+        assert_eq!(input(translate(Key::BackSpace, alt).unwrap()), b"\x1b\x7f");
         // Application-cursor mode applies to unmodified arrows too.
         assert_eq!(
-            input(translate_with_cursor_mode(
-                Key::Right,
-                ModifierType::empty(),
-                true
-            )
-            .unwrap()),
+            input(translate_with_cursor_mode(Key::Right, ModifierType::empty(), true).unwrap()),
             b"\x1bOC"
         );
     }
@@ -426,30 +408,7 @@ mod tests {
     }
 }
 
-/// Encode a mouse report for applications that enabled mouse reporting
-/// (modes 1000/1002/1003; 1006 = SGR encoding).
-/// `button` is the protocol button code (0 left, 1 middle, 2 right,
-/// 64 wheel-up, 65 wheel-down) — motion adds 32. `col`/`row` are
-/// 1-based cell coordinates, clamped to the encodable range.
-pub fn mouse_report(button: u32, col: i32, row: i32, sgr: bool, release: bool) -> Vec<u8> {
-    let col = col.clamp(1, 223);
-    let row = row.clamp(1, 223);
-    if sgr {
-        let fin = if release && button < 64 { 'm' } else { 'M' };
-        format!("\x1b[<{};{};{}{}", button, col, row, fin).into_bytes()
-    } else {
-        // X10: release is encoded as button 3.
-        let code = if release && button < 64 { 3 } else { button };
-        vec![
-            0x1b,
-            b'[',
-            b'M',
-            (code + 32) as u8,
-            (col + 32) as u8,
-            (row + 32) as u8,
-        ]
-    }
-}
+pub use crate::terminal::mouse_report;
 
 #[cfg(test)]
 mod mouse_report_tests {

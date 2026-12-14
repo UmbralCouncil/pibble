@@ -1,6 +1,6 @@
 [package]
 name = "pibble"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.85"
 description = "Pibble: an accessibility-first Linux terminal emulator (Phase 1 foundation)"
@@ -13,6 +13,20 @@ path = "src/lib.rs"
 [[bin]]
 name = "pibble"
 path = "src/main.rs"
+required-features = ["gtk-ui"]
+
+[[example]]
+name = "vulkan-preview"
+required-features = ["vulkan-preview"]
+
+[[example]]
+name = "bench"
+required-features = ["gtk-ui"]
+
+[features]
+default = ["gtk-ui"]
+gtk-ui = ["dep:gtk4"]
+vulkan-preview = ["dep:accesskit", "dep:accesskit_winit", "dep:arboard", "dep:bytemuck", "dep:fontdue", "dep:pollster", "dep:rustybuzz", "dep:wgpu", "dep:winit"]
 
 [dependencies]
 portable-pty = "0.9"
@@ -21,7 +35,16 @@ vte = { version = "=0.15.0", features = ["ansi"] }
 unicode-width = "0.2"
 base64 = "0.22"
 mlua = { version = "0.10", features = ["lua54", "vendored"] }
-gtk4 = { version = "0.10", features = ["v4_16"] }
+gtk4 = { version = "0.10", features = ["v4_16"], optional = true }
+accesskit = { version = "0.24", optional = true }
+accesskit_winit = { version = "0.33", optional = true }
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"], optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+fontdue = { version = "0.9", optional = true }
+pollster = { version = "0.4", optional = true }
+rustybuzz = { version = "0.20", optional = true }
+wgpu = { version = "24", default-features = false, features = ["wgsl"], optional = true }
+winit = { version = "0.30", optional = true }
 
 [profile.release]
 lto = "thin"

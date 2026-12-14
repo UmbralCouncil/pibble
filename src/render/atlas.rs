@@ -130,16 +130,18 @@ impl GlyphAtlas {
             }
             let last = self.pages.len() - 1;
             match self.pages[last].alloc(w, h) {
-                Some((x, y)) => break Slot {
-                    page: last,
-                    x,
-                    y,
-                    w,
-                    h,
-                    bearing_x,
-                    bearing_y,
-                    color,
-                },
+                Some((x, y)) => {
+                    break Slot {
+                        page: last,
+                        x,
+                        y,
+                        w,
+                        h,
+                        bearing_x,
+                        bearing_y,
+                        color,
+                    }
+                }
                 None => {
                     if self.pages.len() >= MAX_PAGES {
                         self.pages.clear();
@@ -206,10 +208,7 @@ fn rasterize_layout(layout: &pango::Layout) -> (cairo::ImageSurface, i32, i32) {
     let h = ((f64::from(ink.height()) / scale).ceil() as i32).max(1);
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).expect("glyph surface");
     let ctx = cairo::Context::new(&surface).expect("glyph context");
-    ctx.translate(
-        -f64::from(ink.x()) / scale,
-        -f64::from(ink.y()) / scale,
-    );
+    ctx.translate(-f64::from(ink.x()) / scale, -f64::from(ink.y()) / scale);
     ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0);
     unsafe {
         pango_cairo_show_layout(ctx.to_raw_none(), layout.to_glib_none().0);
@@ -240,9 +239,7 @@ mod tests {
             )
         };
         let layout = pango::Layout::new(&context);
-        layout.set_font_description(Some(&pango::FontDescription::from_string(
-            "Monospace 11",
-        )));
+        layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 11")));
         layout.set_text(text);
         layout
     }
@@ -262,7 +259,11 @@ mod tests {
         };
         let slot = atlas.slot_for(&key, &layout).expect("slot");
         assert!(slot.w > 0 && slot.h > 0);
-        assert_eq!(atlas.slot_for(&key, &layout), Some(slot), "second lookup hits cache");
+        assert_eq!(
+            atlas.slot_for(&key, &layout),
+            Some(slot),
+            "second lookup hits cache"
+        );
         assert!(atlas.page_surface(slot.page).is_some());
     }
 }

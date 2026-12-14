@@ -13,8 +13,8 @@ transport, OSC 8/52/133 protocols, kitty keyboard subset, and an
 AT-SPI accessible-text interface. See `docs/roadmap.md` for the phase
 plan, `docs/implementation-status.md` for status, and
 `docs/packaging.md` for distro shipping. Known open items: full
-Orca acceptance run, graphics-protocol rendering (payloads are
-safely ignored for now), and Arch ARM builds (blocked upstream).
+Orca acceptance run and graphics-protocol rendering (payloads are
+safely ignored for now). Windows and macOS builds are deferred.
 
 <img src="assets/org.pibble.Pibble.png" alt="Pibble icon" width="128">
 
@@ -88,6 +88,15 @@ Pibble paints text and backgrounds as GTK/GSK render nodes. GTK selects its
 available GPU renderer (OpenGL or Vulkan) and falls back when needed;
 `GSK_RENDERER` can override that selection for diagnostics.
 
+For a deterministic software-rendering run, set `PIBBLE_RENDERER=software`.
+This disables Pibble's optional shader path and selects GSK's Cairo renderer
+(unless `GSK_RENDERER` was explicitly set). The terminal model and snapshot
+construction are unchanged, so this mode is useful for fallback testing and
+systems without working GPU acceleration.
+
+Pibble is single-instance by default. Use `pibble --new-window` to launch an
+independent process and window when separate workspaces are required.
+
 - Type normally; Ctrl+C sends SIGINT to the foreground process.
 - **Copy/paste:** Ctrl+Shift+C / Ctrl+Shift+V (Shift+Insert also pastes).
 - **Scrollback:** mouse wheel, Shift+PageUp/PageDown (page),
@@ -98,6 +107,26 @@ available GPU renderer (OpenGL or Vulkan) and falls back when needed;
   on our side; double-click selects a word; Ctrl+click opens links.
 - Close the window (or Alt+F4) to terminate all shells cleanly —
   no orphaned processes.
+
+### Vulkan preview
+
+Run the experimental Vulkan terminal from the source tree:
+
+```sh
+nix develop .#vulkan -c cargo run --no-default-features --features vulkan-preview --example vulkan-preview
+```
+
+The preview opens a live terminal. Append `-- COMMAND [ARGS...]` to launch
+a program or `-- --session NAME` to attach to a persistent tmux session.
+Set `PIBBLE_PREVIEW_FONT` to use a specific font file. Pass `-- --smoke-test`
+to exit after drawing output from a PTY input and output round trip.
+
+Click `+` or press Ctrl+Shift+T to open a tab. Use Ctrl+Tab and
+Ctrl+Shift+Tab to switch tabs, and Ctrl+Shift+W to close the focused tab.
+Each tab has its own shell and scrollback.
+
+Splits, workspace restoration, and search are available in the GTK frontend.
+The Vulkan preview exposes its tabs and visible terminal text through AccessKit.
 
 ### Shortcuts
 
@@ -115,10 +144,8 @@ available GPU renderer (OpenGL or Vulkan) and falls back when needed;
 
 ### Configuration
 
-`~/.config/pibble/config.toml` may set `font`, `shell`, `columns`,
-`rows`, `scrollback`, `ssh` (`user@host`), `clipboard_from_apps`
-(`true` to allow OSC 52 clipboard access by applications), and
-`lua_actions` (path to a Lua file defining palette actions).
+See the [configuration guide](docs/configuration.md) for supported settings,
+SSH setup, clipboard policy, Lua actions, and current limitations.
 Layout (tabs/splits) persists separately in `workspace.toml`.
 Set `PIBBLE_DEBUG=1` for key/input diagnostics on stderr.
 

@@ -179,12 +179,14 @@ impl GpuRenderer {
                         continue;
                     }
                     let idx = row_idx * cols + col;
-                    let selected = selection
-                        .is_some_and(|(s, e)| cell.offset >= s && cell.offset < e);
+                    let selected =
+                        selection.is_some_and(|(s, e)| cell.offset >= s && cell.offset < e);
                     let mut bg = if selected { selected_bg } else { run.bg };
                     let fg = if selected { DEFAULT_FG } else { run.fg };
                     if cursor_on
-                        && snap.cursor.is_some_and(|cur| cur.col == col && cur.row == row_idx)
+                        && snap
+                            .cursor
+                            .is_some_and(|cur| cur.col == col && cur.row == row_idx)
                     {
                         bg = CURSOR_COLOR;
                     }
@@ -194,7 +196,12 @@ impl GpuRenderer {
                         match self.slot_index(widget, &desc, &cell.text, cache.as_deref_mut()) {
                             Some(id) => {
                                 slot_id = id;
-                                if self.slot_color.get((id - 1) as usize).copied().unwrap_or(false) {
+                                if self
+                                    .slot_color
+                                    .get((id - 1) as usize)
+                                    .copied()
+                                    .unwrap_or(false)
+                                {
                                     flags |= 128;
                                 }
                             }
@@ -247,7 +254,9 @@ impl GpuRenderer {
         let uv_tex = rgba16_texture(nslots as u32, 1, &uv_data);
 
         if self.shader.is_none() {
-            self.shader = Some(gsk::GLShader::from_bytes(&gtk4::glib::Bytes::from(SHADER_SRC.as_bytes())));
+            self.shader = Some(gsk::GLShader::from_bytes(&gtk4::glib::Bytes::from(
+                SHADER_SRC.as_bytes(),
+            )));
         }
         let shader = self.shader.as_ref().unwrap();
 
@@ -255,13 +264,20 @@ impl GpuRenderer {
         let i_grid = shader.find_uniform_by_name("u_grid");
         let i_cell = shader.find_uniform_by_name("u_cell_px");
         let i_slots = shader.find_uniform_by_name("u_slots");
-        if i_grid < 0 || i_cell < 0 || i_slots < 0 { return false; }
+        if i_grid < 0 || i_cell < 0 || i_slots < 0 {
+            return false;
+        }
         builder.set_vec2(i_grid, &graphene2(cols as f32, rows as f32));
         builder.set_vec2(i_cell, &graphene2(cell_w as f32, cell_h as f32));
         builder.set_float(i_slots, nslots as f32);
         let args = builder.to_args();
 
-        let bounds = graphene_rect(0.0, 0.0, cols as f32 * cell_w as f32, rows as f32 * cell_h as f32);
+        let bounds = graphene_rect(
+            0.0,
+            0.0,
+            cols as f32 * cell_w as f32,
+            rows as f32 * cell_h as f32,
+        );
         let node = gsk::GLShaderNode::new(
             shader,
             &bounds,

@@ -71,7 +71,7 @@ shell process ⇄ PTY (portable-pty)
 ## Limitations (honest)
 
 - **Orca compatibility is NOT claimed.** AT-SPI text/caret retrieval with
-  `pyatspi` works, and the Phase 0.5/0.7 spikes showed Orca reacting to a
+  `pyatspi` works, and the accessibility validation showed Orca reacting to a
   similar widget, but a full Orca keyboard workflow (focus speech, line/
   word review, selection review, braille) against this widget has not been
   run. This remains the Phase 3 acceptance gate from the architecture doc.
@@ -86,7 +86,7 @@ shell process ⇄ PTY (portable-pty)
   gated on real presentation measurements (none exist yet).
 - **Cell metrics come from `M` advance/line height.** Ligatures spanning
   cells, ZWJ emoji clusters (engine stores them as separate wide cells,
-  see Phase 0.7), and bidi visual reordering will misalign; text offsets
+  see the current engine tests), and bidi visual reordering will misalign; text offsets
   stay correct, glyph placement is approximate.
 - **Input queue is unbounded** (PTY writer channel) — no backpressure if a
   program outputs faster than the UI consumes; the reader channel is

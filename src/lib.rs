@@ -10,8 +10,11 @@
 //! - [`app`] — GTK application/window/widget wiring the layers together.
 
 pub mod accessibility;
+#[cfg(feature = "gtk-ui")]
 pub mod app;
 pub mod config;
 pub mod pty;
+#[cfg(feature = "gtk-ui")]
 pub mod render;
 pub mod terminal;
+pub mod ui;

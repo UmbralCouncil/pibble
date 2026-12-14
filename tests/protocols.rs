@@ -1,7 +1,6 @@
 //! Phase 3 protocol tests: OSC 133/8, kitty keyboard modes, synchronized
 //! output, and hostile/oversized graphics payloads (must be inert).
 
-use pibble::app::command_blocks::CommandBlocks;
 use pibble::terminal::{new_pibble_engine, EngineEvent, SemanticKind, TerminalEngine};
 
 fn engine() -> Box<dyn TerminalEngine> {
@@ -73,7 +72,10 @@ fn osc133_split_across_feeds() {
 }
 
 #[test]
+#[cfg(feature = "gtk-ui")]
 fn osc133_drives_command_block_index() {
+    use pibble::app::command_blocks::CommandBlocks;
+
     let mut e = engine();
     let mut blocks = CommandBlocks::new();
     for chunk in [

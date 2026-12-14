@@ -21,7 +21,7 @@
         # Phase 1 application (default).
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "pibble";
-          version = "0.1.2";
+          version = "0.1.3";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 makeWrapper ];
@@ -67,6 +67,14 @@
       });
 
       devShells = forAllSystems (pkgs: {
+        vulkan = pkgs.mkShell {
+          packages = with pkgs; [ cargo rustc fontconfig tmux ];
+          shellHook = ''
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath (with pkgs; [
+              vulkan-loader wayland libxkbcommon libx11 libxcursor libxi libxrandr
+            ])}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          '';
+        };
         default = pkgs.mkShell {
           shellHook = ''
             export GI_TYPELIB_PATH="${pkgs.at-spi2-core}/lib/girepository-1.0:${pkgs.gobject-introspection}/lib/girepository-1.0''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"

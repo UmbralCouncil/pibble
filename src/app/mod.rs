@@ -14,8 +14,8 @@ use crate::config::Config;
 use gtk4::glib;
 use gtk4::glib::subclass::prelude::*;
 use gtk4::prelude::*;
-use std::cell::RefCell;
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -24,10 +24,12 @@ use terminal_widget::TerminalWidget;
 const APP_ID: &str = "org.pibble.Pibble";
 
 pub fn run() -> ExitCode {
+    configure_renderer_environment();
     let config = Config::load();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
-        println!("Usage: pibble [--session NAME] [--] [COMMAND [ARGS...]]");
+        println!("Usage: pibble [--new-window] [--session NAME] [--] [COMMAND [ARGS...]]");
+        println!("  --new-window     start an independent window/process");
         println!("  --session NAME   attach panes to named tmux sessions (persistent)");
         println!("  --version        print version and exit");
         return ExitCode::SUCCESS;
@@ -36,8 +38,13 @@ pub fn run() -> ExitCode {
         println!("pibble {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    let new_window = args.first().map(String::as_str) == Some("--new-window");
+    if new_window {
+        args.remove(0);
+    }
     let session_name = (args.first().map(String::as_str) == Some("--session"))
-        .then(|| args.get(1).cloned()).flatten();
+        .then(|| args.get(1).cloned())
+        .flatten();
     let command = match launch_command(args) {
         Ok(command) => command,
         Err(message) => {
@@ -48,7 +55,7 @@ pub fn run() -> ExitCode {
     // Command/session invocations own a separate process and window.
     // A bare launch stays single-instance so two windows never race to
     // save the same unnamed workspace file.
-    let flags = if session_name.is_some() || !command.is_empty() {
+    let flags = if new_window || session_name.is_some() || !command.is_empty() {
         gtk4::gio::ApplicationFlags::NON_UNIQUE
     } else {
         gtk4::gio::ApplicationFlags::empty()
@@ -59,6 +66,22 @@ pub fn run() -> ExitCode {
         build_window(app, &exit_config, &command, session_name.as_deref());
     });
     app.run_with_args::<&str>(&[]).into()
+}
+
+/// Apply renderer selection before GTK initializes its display and GSK
+/// renderer.  The software backend deliberately remains the ordinary GTK
+/// snapshot painter: terminal state is rendered through Pango/GSK nodes, and
+/// GSK's Cairo renderer performs the final rasterization.  Respect an
+/// explicitly supplied `GSK_RENDERER` so diagnostics can choose another
+/// backend without Pibble silently overriding it.
+fn configure_renderer_environment() {
+    if std::env::var_os("PIBBLE_RENDERER").is_some_and(|v| v == "software")
+        && std::env::var_os("GSK_RENDERER").is_none()
+    {
+        // SAFETY: this runs at process startup, before GTK/GSK initialization
+        // and before any threads are created by the application.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
 }
 
 fn launch_command(mut args: Vec<String>) -> Result<Vec<String>, String> {
@@ -78,7 +101,7 @@ fn launch_command(mut args: Vec<String>) -> Result<Vec<String>, String> {
         args.remove(0);
     } else if args.first().is_some_and(|arg| arg.starts_with('-')) {
         return Err(format!(
-            "unknown option: {}\nusage: pibble [--session NAME] [--] [COMMAND [ARGS...]]",
+                "unknown option: {}\nusage: pibble [--new-window] [--session NAME] [--] [COMMAND [ARGS...]]",
             args[0]
         ));
     }
@@ -86,17 +109,28 @@ fn launch_command(mut args: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 fn valid_session_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn is_shell_command(name: &str) -> bool {
-    matches!(name.rsplit('/').next().unwrap_or(name),
-        "bash" | "zsh" | "fish" | "sh" | "dash" | "-bash" | "-zsh" | "-fish")
+    matches!(
+        name.rsplit('/').next().unwrap_or(name),
+        "bash" | "zsh" | "fish" | "sh" | "dash" | "-bash" | "-zsh" | "-fish"
+    )
 }
 
 fn tmux_command(name: &str) -> Vec<String> {
-    vec!["tmux".into(), "new-session".into(), "-A".into(), "-s".into(), name.into()]
+    vec![
+        "tmux".into(),
+        "new-session".into(),
+        "-A".into(),
+        "-s".into(),
+        name.into(),
+    ]
 }
 
 /// `tmux display-message` for a session's foreground command, bounded so a
@@ -105,7 +139,13 @@ fn tmux_display_message(name: &str) -> Option<std::process::Output> {
     use std::io::Read;
     use std::process::Stdio;
     let mut child = std::process::Command::new("tmux")
-        .args(["display-message", "-p", "-t", name, "#{pane_current_command}"])
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            name,
+            "#{pane_current_command}",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -116,7 +156,11 @@ fn tmux_display_message(name: &str) -> Option<std::process::Output> {
             Some(status) => {
                 let mut stdout = Vec::new();
                 let _ = child.stdout.take()?.read_to_end(&mut stdout);
-                return Some(std::process::Output { status, stdout, stderr: Vec::new() });
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
             }
             None => {
                 if std::time::Instant::now() >= deadline {
@@ -134,9 +178,15 @@ fn new_pane_name(base: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_nanos();
-    format!("{}-{}-{now:x}-{n}", &base[..base.len().min(20)], std::process::id())
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{}-{}-{now:x}-{n}",
+        &base[..base.len().min(20)],
+        std::process::id()
+    )
 }
 
 #[cfg(test)]
@@ -371,19 +421,30 @@ impl Workspace {
     fn task_for_leaf(leaf: &Leaf) -> Option<String> {
         if let Some(name) = &leaf.session_name {
             let output = tmux_display_message(name)?;
-            if !output.status.success() { return None; }
+            if !output.status.success() {
+                return None;
+            }
             let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if command.is_empty() || is_shell_command(&command) { None } else { Some(command) }
+            if command.is_empty() || is_shell_command(&command) {
+                None
+            } else {
+                Some(command)
+            }
         } else {
             leaf.term.active_task_name()
         }
     }
 
     fn confirm_tasks(&self, tasks: Vec<String>, action: impl FnOnce() + 'static) {
-        if tasks.is_empty() { action(); return; }
+        if tasks.is_empty() {
+            action();
+            return;
+        }
         // One confirmation at a time: repeated close requests while a
         // dialog is up must not stack further dialogs (or actions).
-        if self.confirm_pending.get() { return; }
+        if self.confirm_pending.get() {
+            return;
+        }
         self.confirm_pending.set(true);
         let names = tasks.into_iter().take(3).collect::<Vec<_>>().join(", ");
         let dialog = gtk4::AlertDialog::builder()
@@ -414,8 +475,11 @@ impl Workspace {
     }
 
     fn tasks_in_tab(&self, idx: usize) -> Vec<String> {
-        self.tabs.borrow().get(idx).map(|tab| tab.leaves.iter()
-            .filter_map(Self::task_for_leaf).collect()).unwrap_or_default()
+        self.tabs
+            .borrow()
+            .get(idx)
+            .map(|tab| tab.leaves.iter().filter_map(Self::task_for_leaf).collect())
+            .unwrap_or_default()
     }
 
     fn start_new_leaf(&self, leaf: &mut Leaf) {
@@ -518,19 +582,29 @@ impl Workspace {
         leaf.term.terminate();
         if kill_session {
             if let Some(name) = &leaf.session_name {
-                let _ = std::process::Command::new("tmux").args(["kill-session", "-t", name]).status();
+                let _ = std::process::Command::new("tmux")
+                    .args(["kill-session", "-t", name])
+                    .status();
             }
         }
     }
 
     fn detach_pane(&self) {
         let idx = self.current_index();
-        let Some(focused) = self.focused_terminal() else { return; };
+        let Some(focused) = self.focused_terminal() else {
+            return;
+        };
         let (name, number, single_leaf) = {
             let tabs = self.tabs.borrow();
-            let Some(tab) = tabs.get(idx) else { return; };
-            let Some(name) = tab.leaves.iter().find(|leaf| leaf.term == focused)
-                .and_then(|leaf| leaf.session_name.clone()) else {
+            let Some(tab) = tabs.get(idx) else {
+                return;
+            };
+            let Some(name) = tab
+                .leaves
+                .iter()
+                .find(|leaf| leaf.term == focused)
+                .and_then(|leaf| leaf.session_name.clone())
+            else {
                 drop(tabs);
                 self.announce_focused(
                     "Detach is only available in a named session. Relaunch with pibble --session NAME.",
@@ -541,7 +615,9 @@ impl Workspace {
         };
         self.detached.borrow_mut().push(name);
         if single_leaf {
-            if self.tabs.borrow().len() == 1 { self.new_tab(None); }
+            if self.tabs.borrow().len() == 1 {
+                self.new_tab(None);
+            }
             self.close_tab_by_number_force(number, false);
         } else {
             self.close_pane_force(false);
@@ -582,8 +658,11 @@ impl Workspace {
         let page = self.notebook.append_page(&root, Some(&label_box));
         for (index, leaf) in leaves.iter_mut().enumerate() {
             if let Some(base) = &self.session_name {
-                let name = restored.get(index).filter(|n| valid_session_name(n))
-                    .cloned().unwrap_or_else(|| {
+                let name = restored
+                    .get(index)
+                    .filter(|n| valid_session_name(n))
+                    .cloned()
+                    .unwrap_or_else(|| {
                         if index == 0 && self.initial_command.borrow().is_some() {
                             base.clone()
                         } else {
@@ -596,7 +675,9 @@ impl Workspace {
             } else if index == 0 && !self.restoring.get() {
                 let command = self.initial_command.borrow_mut().take();
                 leaf.term.start_with_command(command.as_deref());
-            } else { leaf.term.start(); }
+            } else {
+                leaf.term.start();
+            }
         }
         self.tabs.borrow_mut().push(TabPage {
             number,
@@ -610,7 +691,9 @@ impl Workspace {
         if let Some(first) = self.tabs.borrow().last().and_then(|t| t.leaves.first()) {
             focus_deferred(&first.term);
         }
-        if !self.restoring.get() { self.save_workspace(); }
+        if !self.restoring.get() {
+            self.save_workspace();
+        }
     }
 
     /// Build a pane tree from a serialized expression:
@@ -693,10 +776,21 @@ impl Workspace {
                 if paned.orientation() == orientation && sibling_is_leaf(&paned, &box_widget) =>
             {
                 let tasks = other_child(&paned, &box_widget)
-                    .map(|sibling| collect_terminals(&sibling).iter().filter_map(|term| {
-                        self.tabs.borrow().get(idx)?.leaves.iter().find(|l| l.term == *term)
-                            .and_then(Self::task_for_leaf)
-                    }).collect()).unwrap_or_default();
+                    .map(|sibling| {
+                        collect_terminals(&sibling)
+                            .iter()
+                            .filter_map(|term| {
+                                self.tabs
+                                    .borrow()
+                                    .get(idx)?
+                                    .leaves
+                                    .iter()
+                                    .find(|l| l.term == *term)
+                                    .and_then(Self::task_for_leaf)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let weak = self.self_ref.borrow().clone();
                 let paned = paned.clone();
                 let box_widget = box_widget.clone();
@@ -808,8 +902,12 @@ impl Workspace {
             }
         }
         for t in &doomed {
-            if let Some(leaf) = self.tabs.borrow().get(idx).and_then(|tab| tab.leaves.iter()
-                .find(|leaf| leaf.term == *t).cloned()) {
+            if let Some(leaf) = self
+                .tabs
+                .borrow()
+                .get(idx)
+                .and_then(|tab| tab.leaves.iter().find(|leaf| leaf.term == *t).cloned())
+            {
                 self.close_leaf(&leaf, true);
             }
         }
@@ -827,11 +925,20 @@ impl Workspace {
     /// Close the focused pane (promoting its sibling subtree), or the
     /// whole tab if it is the only pane.
     fn close_pane(&self) {
-        let Some(focused) = self.focused_terminal() else { return; };
+        let Some(focused) = self.focused_terminal() else {
+            return;
+        };
         let idx = self.current_index();
-        let tasks = self.tabs.borrow().get(idx).into_iter().flat_map(|tab| tab.leaves.iter())
-            .find(|leaf| leaf.term == focused).and_then(Self::task_for_leaf)
-            .into_iter().collect();
+        let tasks = self
+            .tabs
+            .borrow()
+            .get(idx)
+            .into_iter()
+            .flat_map(|tab| tab.leaves.iter())
+            .find(|leaf| leaf.term == focused)
+            .and_then(Self::task_for_leaf)
+            .into_iter()
+            .collect();
         let weak = self.self_ref.borrow().clone();
         self.confirm_tasks(tasks, move || {
             if let Some(ws) = weak.as_ref().and_then(std::rc::Weak::upgrade) {
@@ -863,8 +970,12 @@ impl Workspace {
             }
             return;
         };
-        if let Some(leaf) = self.tabs.borrow().get(idx).and_then(|tab| tab.leaves.iter()
-            .find(|leaf| leaf.term == focused).cloned()) {
+        if let Some(leaf) = self
+            .tabs
+            .borrow()
+            .get(idx)
+            .and_then(|tab| tab.leaves.iter().find(|leaf| leaf.term == focused).cloned())
+        {
             self.close_leaf(&leaf, kill_session);
         }
         if let Some(tab) = self.tabs.borrow_mut().get_mut(idx) {
@@ -1082,9 +1193,12 @@ impl Workspace {
         for (i, tab) in self.tabs.borrow().iter().enumerate() {
             content.push_str(&format!("tab{i}={}\n", serialize_pane(&tab.root)));
             for (j, term) in collect_terminals(&tab.root).iter().enumerate() {
-                if let Some(name) = tab.leaves.iter()
+                if let Some(name) = tab
+                    .leaves
+                    .iter()
                     .find(|leaf| leaf.term == *term)
-                    .and_then(|leaf| leaf.session_name.as_deref()) {
+                    .and_then(|leaf| leaf.session_name.as_deref())
+                {
                     content.push_str(&format!("pane{i}_{j}={name}\n"));
                 }
             }
@@ -1126,8 +1240,11 @@ impl Workspace {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            if let Some(index) = key.trim().strip_prefix("detached")
-                .and_then(|n| n.parse::<usize>().ok()) {
+            if let Some(index) = key
+                .trim()
+                .strip_prefix("detached")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
                 if valid_session_name(value.trim()) {
                     detached.push((index, value.trim().to_string()));
                 }
@@ -1165,11 +1282,15 @@ impl Workspace {
             return vec![("L".to_string(), Vec::new())];
         }
         tabs.sort_by_key(|(i, _)| *i);
-        tabs.into_iter().map(|(i, e)| {
-            let count = e.chars().filter(|c| *c == 'L').count();
-            let names = (0..count).map(|j| panes.remove(&(i, j)).unwrap_or_default()).collect();
-            (e, names)
-        }).collect()
+        tabs.into_iter()
+            .map(|(i, e)| {
+                let count = e.chars().filter(|c| *c == 'L').count();
+                let names = (0..count)
+                    .map(|j| panes.remove(&(i, j)).unwrap_or_default())
+                    .collect();
+                (e, names)
+            })
+            .collect()
     }
 
     fn terminate_all(&self) {
@@ -1181,7 +1302,12 @@ impl Workspace {
     }
 }
 
-fn build_window(app: &gtk4::Application, config: &Config, command: &[String], session_name: Option<&str>) {
+fn build_window(
+    app: &gtk4::Application,
+    config: &Config,
+    command: &[String],
+    session_name: Option<&str>,
+) {
     if let Some(win) = app.active_window() {
         win.present();
         return;
@@ -1191,7 +1317,6 @@ fn build_window(app: &gtk4::Application, config: &Config, command: &[String], se
     window.set_title(Some("Pibble"));
 
     window.add_css_class("pibble");
-    window.set_icon_name(Some(APP_ID));
     let css = gtk4::CssProvider::new();
     css.load_from_string(include_str!("theme.css"));
     gtk4::style_context_add_provider_for_display(
@@ -1203,25 +1328,20 @@ fn build_window(app: &gtk4::Application, config: &Config, command: &[String], se
     let header = gtk4::HeaderBar::new();
     let brand = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     brand.add_css_class("brand");
-    let icon_bytes = glib::Bytes::from_static(include_bytes!("../../assets/org.pibble.Pibble.png"));
-    if let Ok(icon) = gtk4::gdk::Texture::from_bytes(&icon_bytes) {
-        let image = gtk4::Image::from_paintable(Some(&icon));
-        image.set_pixel_size(40);
-        image.set_accessible_role(gtk4::AccessibleRole::Presentation);
-        brand.append(&image);
-    }
     brand.append(&gtk4::Label::new(Some("Pibble")));
     header.set_title_widget(Some(&brand));
     window.set_titlebar(Some(&header));
 
-    let new_btn = gtk4::Button::with_label("+ Tab");
+    let new_btn = gtk4::Button::with_label(crate::ui::TopBarAction::NewTab.label());
     let split_btn = gtk4::Button::with_label("Split");
-    let search_btn = gtk4::Button::with_label("Search");
-    let palette_btn = gtk4::Button::with_label("Commands");
+    let search_btn = gtk4::Button::with_label(crate::ui::TopBarAction::Search.label());
+    let palette_btn = gtk4::Button::with_label(crate::ui::TopBarAction::Commands.label());
+    let ssh_btn = gtk4::Button::with_label(crate::ui::TopBarAction::NewSshSession.label());
     header.pack_start(&new_btn);
     header.pack_start(&split_btn);
     header.pack_start(&search_btn);
     header.pack_start(&palette_btn);
+    header.pack_start(&ssh_btn);
 
     let notebook = gtk4::Notebook::new();
     notebook.set_show_border(false);
@@ -1323,16 +1443,13 @@ fn build_window(app: &gtk4::Application, config: &Config, command: &[String], se
     }
     {
         let st = Rc::clone(&state);
-        search_btn.connect_clicked(move |_| {
-            let next = !st.search_bar.is_visible();
-            st.show_search(next);
-        });
+        ssh_btn.connect_clicked(move |_| st.new_tab(None));
     }
     {
         let st = Rc::clone(&state);
-        palette_btn.connect_clicked(move |_| {
-            let _ = &st;
-            // popdown/popup toggle handled below via palette ref clone
+        search_btn.connect_clicked(move |_| {
+            let next = !st.search_bar.is_visible();
+            st.show_search(next);
         });
     }
     {
@@ -1502,8 +1619,12 @@ fn build_window(app: &gtk4::Application, config: &Config, command: &[String], se
         let st = Rc::clone(&state);
         window.connect_close_request(move |_| {
             if !st.close_confirmed.get() {
-                let tasks: Vec<String> = if st.session_name.is_some() { Vec::new() } else {
-                    (0..st.tabs.borrow().len()).flat_map(|idx| st.tasks_in_tab(idx)).collect()
+                let tasks: Vec<String> = if st.session_name.is_some() {
+                    Vec::new()
+                } else {
+                    (0..st.tabs.borrow().len())
+                        .flat_map(|idx| st.tasks_in_tab(idx))
+                        .collect()
                 };
                 if !tasks.is_empty() {
                     let weak = st.self_ref.borrow().clone();
@@ -1539,10 +1660,7 @@ fn build_window(app: &gtk4::Application, config: &Config, command: &[String], se
         state.new_tab_expr_with_sessions(&expr, &names);
     }
     state.restoring.set(false);
-    if had_workspace
-        && state.session_name.is_none()
-        && state.initial_command.borrow().is_some()
-    {
+    if had_workspace && state.session_name.is_none() && state.initial_command.borrow().is_some() {
         state.new_tab(None);
     }
     state.save_workspace();
