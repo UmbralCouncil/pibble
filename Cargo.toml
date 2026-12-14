@@ -1,6 +1,6 @@
 [package]
 name = "pibble"
-version = "0.1.5"
+version = "0.1.6"
 default-run = "pibble"
 autoexamples = false
 edition = "2021"

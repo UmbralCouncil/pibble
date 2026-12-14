@@ -2,7 +2,8 @@ use std::{collections::HashMap, error::Error, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use fontdue::Font;
-use pibble::terminal::{Rgb, Snapshot, CURSOR_COLOR, DEFAULT_BG};
+use pibble::config::Theme;
+use pibble::terminal::{Rgb, Snapshot};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
@@ -267,6 +268,8 @@ impl<'a> Atlas<'a> {
         origin_x: f32,
         origin_y: f32,
         focused: bool,
+        scroll_info: Option<(usize, usize)>,
+        theme: &Theme,
     ) -> Vec<Quad> {
         let mut quads = Vec::new();
         let (cell_w, cell_h) = cell_size(font, f64::from(size / 18.0));
@@ -289,7 +292,7 @@ impl<'a> Atlas<'a> {
             });
         };
         for (row, cells) in snapshot.lines.iter().enumerate() {
-            for (col, cell) in cells.iter().enumerate().filter(|(_, c)| c.bg != DEFAULT_BG) {
+            for (col, cell) in cells.iter().enumerate().filter(|(_, c)| c.bg != theme.bg) {
                 push(
                     origin_x + padding + col as f32 * cell_w,
                     origin_y + padding + row as f32 * cell_h,
@@ -360,24 +363,43 @@ impl<'a> Atlas<'a> {
                 cell_w,
                 2.0,
                 solid,
-                CURSOR_COLOR,
+                theme.cursor,
             );
         }
         if focused {
             let w = snapshot.cols as f32 * cell_w;
             let h = snapshot.rows as f32 * cell_h;
-            let accent = CURSOR_COLOR;
+            let accent = theme.cursor;
             push(origin_x, origin_y, w, 2.0, solid, accent);
             push(origin_x, origin_y + h - 2.0, w, 2.0, solid, accent);
             push(origin_x, origin_y, 2.0, h, solid, accent);
             push(origin_x + w - 2.0, origin_y, 2.0, h, solid, accent);
         }
+        if let Some((history, scrolled)) = scroll_info.filter(|(h, _)| *h > 0) {
+            let (track, thumb) = scrollbar_rects(
+                origin_x,
+                origin_y,
+                snapshot.cols,
+                snapshot.rows,
+                history,
+                scrolled,
+                cell_w,
+                cell_h,
+            );
+            push(track.0, track.1, track.2, track.3, solid, theme.palette_bg);
+            let thumb_color = if focused {
+                theme.tab_active_bg
+            } else {
+                theme.divider
+            };
+            push(thumb.0, thumb.1, thumb.2, thumb.3, solid, thumb_color);
+        }
         quads
     }
 }
 
-fn solid_quad(x: f32, y: f32, w: f32, h: f32, width: u32, height: u32) -> Quad {
-    let Rgb(r, g, b) = Rgb(90, 100, 120);
+fn solid_quad(x: f32, y: f32, w: f32, h: f32, width: u32, height: u32, color: Rgb) -> Quad {
+    let Rgb(r, g, b) = color;
     Quad {
         bounds: [
             x * 2.0 / width as f32 - 1.0,
@@ -388,6 +410,31 @@ fn solid_quad(x: f32, y: f32, w: f32, h: f32, width: u32, height: u32) -> Quad {
         uv: [0.5 / ATLAS_SIZE as f32; 4],
         color: [r, g, b].map(srgb_to_linear),
     }
+}
+
+/// Scrollbar geometry for a pane: returns (track, thumb) as
+/// (x, y, w, h) in window pixels. Shared by painting and hit-testing.
+pub fn scrollbar_rects(
+    x: f32,
+    y: f32,
+    cols: usize,
+    rows: usize,
+    history: usize,
+    scroll_offset: usize,
+    cell_w: f32,
+    cell_h: f32,
+) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let track_w = (cell_w * 0.7).max(6.0);
+    let track_x = x + cols as f32 * cell_w - track_w;
+    let track_h = rows as f32 * cell_h;
+    let total = (rows + history).max(1) as f32;
+    let thumb_h = (track_h * rows as f32 / total).max(12.0).min(track_h);
+    let from_bottom = scroll_offset as f32 / total;
+    let thumb_y = y + (track_h - thumb_h) * (1.0 - from_bottom);
+    (
+        (track_x, y, track_w, track_h),
+        (track_x, thumb_y, track_w, thumb_h),
+    )
 }
 
 fn srgb_to_linear(channel: u8) -> f32 {
@@ -591,13 +638,14 @@ impl Renderer {
         &self,
         font: &Font,
         face: &rustybuzz::Face<'_>,
-        panes: &[(Snapshot, f32, f32, bool)],
+        panes: &[(Snapshot, f32, f32, bool, Option<(usize, usize)>)],
         dividers: &[(f32, f32, f32, f32)],
+        theme: &Theme,
         scale: f64,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<Frame, Box<dyn Error>> {
         let font_px = font_px(scale);
-        let snapshots: Vec<&Snapshot> = panes.iter().map(|(s, _, _, _)| s).collect();
+        let snapshots: Vec<&Snapshot> = panes.iter().map(|(s, _, _, _, _)| s).collect();
         let atlas = Atlas::new(font, face, font_px, &snapshots, self.emoji.as_deref());
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Pibble glyph atlas"),
@@ -646,7 +694,7 @@ impl Renderer {
             ],
         });
         let mut quads: Vec<Quad> = Vec::new();
-        for (snapshot, ox, oy, focused) in panes {
+        for (snapshot, ox, oy, focused, scroll_info) in panes {
             quads.extend(atlas.quads(
                 snapshot,
                 font,
@@ -656,10 +704,12 @@ impl Renderer {
                 *ox,
                 *oy,
                 *focused,
+                *scroll_info,
+                theme,
             ));
         }
         for &(dx, dy, dw, dh) in dividers {
-            quads.push(solid_quad(dx, dy, dw, dh, size.width, size.height));
+            quads.push(solid_quad(dx, dy, dw, dh, size.width, size.height, theme.divider));
         }
         let (cw, ch) = cell_size(font, scale);
         let slot = super::BRAND_CELLS as f32 * cw;
@@ -671,6 +721,7 @@ impl Renderer {
             side,
             size.width,
             size.height,
+            Rgb(255, 255, 255),
         );
         // Negative U coordinates select the full-color logo in the shader.
         logo.uv = [-2.0, 0.0, -1.0, 1.0];
@@ -695,8 +746,9 @@ impl Renderer {
         &mut self,
         font: &Font,
         face: &rustybuzz::Face<'_>,
-        panes: &[(Snapshot, f32, f32, bool)],
+        panes: &[(Snapshot, f32, f32, bool, Option<(usize, usize)>)],
         dividers: &[(f32, f32, f32, f32)],
+        theme: &Theme,
         dirty: bool,
     ) -> Result<bool, Box<dyn Error>> {
         let size = self.window.inner_size();
@@ -710,7 +762,7 @@ impl Renderer {
                 .as_ref()
                 .is_none_or(|frame| frame.scale != scale || frame.size != size)
         {
-            self.frame = Some(self.make_frame(font, face, panes, dividers, scale, size)?);
+            self.frame = Some(self.make_frame(font, face, panes, dividers, theme, scale, size)?);
         }
         if !self.configured || self.config.width != size.width || self.config.height != size.height
         {
@@ -735,7 +787,7 @@ impl Renderer {
         };
         let view = output.texture.create_view(&Default::default());
         let mut commands = self.device.create_command_encoder(&Default::default());
-        let Rgb(r, g, b) = DEFAULT_BG;
+        let Rgb(r, g, b) = theme.bg;
         {
             let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

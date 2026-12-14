@@ -8,6 +8,53 @@
 
 use std::path::PathBuf;
 
+use crate::terminal::Rgb;
+
+/// User-facing colors. Every value defaults to the historical hardcoded
+/// palette, so an unthemed config renders exactly as before.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Theme {
+    pub bg: Rgb,
+    pub fg: Rgb,
+    pub cursor: Rgb,
+    pub selection_bg: Rgb,
+    pub tab_active_bg: Rgb,
+    pub tab_inactive_bg: Rgb,
+    pub button_bg: Rgb,
+    pub palette_bg: Rgb,
+    pub divider: Rgb,
+    pub search_current_bg: Rgb,
+    pub search_match_bg: Rgb,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            bg: Rgb(13, 16, 23),
+            fg: Rgb(237, 240, 248),
+            cursor: Rgb(183, 160, 255),
+            selection_bg: Rgb(67, 76, 94),
+            tab_active_bg: Rgb(56, 77, 94),
+            tab_inactive_bg: Rgb(46, 52, 64),
+            button_bg: Rgb(38, 44, 82),
+            palette_bg: Rgb(35, 40, 54),
+            divider: Rgb(90, 100, 120),
+            search_current_bg: Rgb(200, 140, 40),
+            search_match_bg: Rgb(120, 95, 30),
+        }
+    }
+}
+
+/// Parse `#rrggbb` or `rrggbb` into an `Rgb`.
+fn parse_hex_color(value: &str) -> Option<Rgb> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some(Rgb(byte(0)?, byte(2)?, byte(4)?))
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub font: String,
@@ -26,6 +73,7 @@ pub struct Config {
     /// Optional Lua actions file (Phase 4). Same trust level as shell rc
     /// files: it is the user's own config code, not a sandbox boundary.
     pub lua_actions: Option<String>,
+    pub theme: Theme,
 }
 
 impl Default for Config {
@@ -41,6 +89,7 @@ impl Default for Config {
             ssh_host: None,
             ssh_profiles: Default::default(),
             ssh_ports: Default::default(),
+            theme: Theme::default(),
         }
     }
 }
@@ -118,7 +167,34 @@ impl Config {
                     }
                     eprintln!("pibble config: invalid SSH profile {name:?}");
                 }
-                "ssh" if !value.is_empty() => config.ssh_host = Some(value.to_string()),
+                "ssh" if !value.is_empty() => {
+                    if valid_host(value) {
+                        config.ssh_host = Some(value.to_string());
+                    } else {
+                        eprintln!("pibble config: invalid ssh host: {value:?}");
+                    }
+                }
+                key if key.starts_with("theme.") => {
+                    let name = &key[6..];
+                    let Some(color) = parse_hex_color(value) else {
+                        eprintln!("pibble config: invalid theme color {name}={value:?}");
+                        continue;
+                    };
+                    match name {
+                        "bg" => config.theme.bg = color,
+                        "fg" => config.theme.fg = color,
+                        "cursor" => config.theme.cursor = color,
+                        "selection_bg" => config.theme.selection_bg = color,
+                        "tab_active_bg" => config.theme.tab_active_bg = color,
+                        "tab_inactive_bg" => config.theme.tab_inactive_bg = color,
+                        "button_bg" => config.theme.button_bg = color,
+                        "palette_bg" => config.theme.palette_bg = color,
+                        "divider" => config.theme.divider = color,
+                        "search_current_bg" => config.theme.search_current_bg = color,
+                        "search_match_bg" => config.theme.search_match_bg = color,
+                        other => eprintln!("pibble config: unknown theme key ignored: {other:?}"),
+                    }
+                }
                 "columns" => match value.parse::<u16>() {
                     Ok(v) if v > 0 => config.columns = v,
                     _ => eprintln!("pibble config: invalid columns: {value:?}"),

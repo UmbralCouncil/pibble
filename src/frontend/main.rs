@@ -24,7 +24,7 @@ use pibble::{
     pty::{Session, SessionEvent},
     terminal::{
         mouse_report, new_engine, resolve_color, CellSnap, ClipboardKind, CursorPos, EngineEvent,
-        Rgb, Snapshot, TerminalEngine, TextAreaSize, CURSOR_COLOR, DEFAULT_BG, DEFAULT_FG,
+        Rgb, Snapshot, TerminalEngine, TextAreaSize, DEFAULT_BG,
     },
 };
 use renderer::Renderer;
@@ -191,6 +191,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         next_session: 1,
         restoring: false,
         mode: None,
+        link_targets: std::collections::HashMap::new(),
         config,
         command,
         renderer: None,
@@ -208,6 +209,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         divider_drag: None,
         dragging: false,
         reported_button: None,
+        scrollbar_drag: None,
     };
     event_loop.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
@@ -243,6 +245,7 @@ struct App<'font> {
     next_session: u64,
     restoring: bool,
     mode: Option<TopMode>,
+    link_targets: std::collections::HashMap<u64, String>,
     renderer: Option<Renderer>,
     error: Option<Box<dyn Error>>,
     smoke_test: bool,
@@ -258,6 +261,7 @@ struct App<'font> {
     divider_drag: Option<(Divider, f32)>,
     dragging: bool,
     reported_button: Option<u32>,
+    scrollbar_drag: Option<(usize, f64)>,
 }
 
 /// One live terminal pane: its own engine + PTY session. A tab owns up
@@ -270,6 +274,12 @@ struct Pane {
     session: Session,
     scroll_offset: usize,
     selection: Option<(usize, usize)>,
+    /// Cached tmux history state (tmux panes keep scrollback in the tmux
+    /// server; the engine sees only the alternate-screen viewport).
+    tmux_hist: usize,
+    tmux_scroll: usize,
+    tmux_in_mode: bool,
+    tmux_last_query: std::time::Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -607,6 +617,12 @@ impl App<'_> {
             session,
             scroll_offset: 0,
             selection: None,
+            tmux_hist: 0,
+            tmux_scroll: 0,
+            tmux_in_mode: false,
+            tmux_last_query: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
         };
         self.next_pane_id += 1;
         pane
@@ -1420,7 +1436,7 @@ impl App<'_> {
             .take(cols)
             .map(|ch| CellSnap {
                 text: ch.to_string(),
-                fg: DEFAULT_FG,
+                fg: self.config.theme.fg,
                 bg,
                 bold: false,
                 italic: false,
@@ -1433,7 +1449,7 @@ impl App<'_> {
         while cells.len() < cols {
             cells.push(CellSnap {
                 text: " ".to_string(),
-                fg: DEFAULT_FG,
+                fg: self.config.theme.fg,
                 bg,
                 bold: false,
                 italic: false,
@@ -1464,7 +1480,7 @@ impl App<'_> {
         let mut label = |text: &str, bg| {
             cells.extend(text.chars().map(|ch| CellSnap {
                 text: ch.to_string(),
-                fg: DEFAULT_FG,
+                fg: self.config.theme.fg,
                 bg,
                 bold: false,
                 italic: false,
@@ -1474,12 +1490,12 @@ impl App<'_> {
                 offset: 0,
             }));
         };
-        label(&" ".repeat(BRAND_CELLS), DEFAULT_BG);
+        label(&" ".repeat(BRAND_CELLS), self.config.theme.bg);
         for index in self.visible_tabs() {
             let bg = if index == self.active {
-                Rgb(56, 77, 94)
+                self.config.theme.tab_active_bg
             } else {
-                Rgb(46, 52, 64)
+                self.config.theme.tab_inactive_bg
             };
             let number = self.tabs[index].id;
             let text = if number < 10_000 {
@@ -1491,9 +1507,9 @@ impl App<'_> {
         }
         for (btn, text, _) in self.bar_buttons() {
             let bg = if btn == BarButton::NewTab {
-                Rgb(46, 52, 64)
+                self.config.theme.tab_inactive_bg
             } else {
-                Rgb(38, 44, 82)
+                self.config.theme.button_bg
             };
             label(text, bg);
         }
@@ -1892,6 +1908,70 @@ impl App<'_> {
         let (rects, _) = self.pane_layout(self.active);
         let cols_grid = usize::from(self.grid_size().cols);
         let bar_buttons = self.bar_buttons();
+        // Hyperlink runs per pane, built before the adapter borrow so the
+        // closure below only reads them. Node ids live in the same base
+        // range as the pane's text rows, offset by 0x8000.
+        let mut pane_links: Vec<(NodeId, Vec<(NodeId, Node)>)> = Vec::new();
+        let mut link_map: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        {
+            let Some(renderer) = self.renderer.as_ref() else {
+                return;
+            };
+            let scale = renderer.window.scale_factor();
+            let (cell_w, cell_h) = renderer::cell_size(&self.font, scale);
+            for &(pane_idx, rx, ry, _rw, _rh) in &rects {
+                let pane = &self.tabs[self.active].panes[pane_idx];
+                let snapshot = pane.engine.snapshot(pane.scroll_offset);
+                let base = (u64::from(self.tabs[self.active].id) << 32)
+                    | ((pane.id & 0xffff) << 12);
+                let mut links: Vec<(NodeId, Node)> = Vec::new();
+                let mut counter: u64 = 0;
+                for (row_idx, row) in snapshot.lines.iter().enumerate() {
+                    let mut run_start: Option<(usize, String)> = None;
+                    let flush = |links: &mut Vec<(NodeId, Node)>,
+                                 counter: &mut u64,
+                                 start_col: usize,
+                                 end_col: usize,
+                                 uri: &str,
+                                 row_idx: usize,
+                                 row: &[pibble::terminal::CellSnap],
+                                 link_map: &mut std::collections::HashMap<u64, String>| {
+                        let id = NodeId(base | 0x8000 | (*counter & 0xfff));
+                        *counter += 1;
+                        let label: String = row[start_col..end_col].iter().map(|c| c.text.as_str()).collect();
+                        let mut node = Node::new(Role::Link);
+                        node.set_label(label);
+                        node.set_bounds(Rect::new(
+                            (rx + start_col as f32 * cell_w).into(),
+                            (ry + row_idx as f32 * cell_h).into(),
+                            (rx + end_col as f32 * cell_w).into(),
+                            (ry + (row_idx + 1) as f32 * cell_h).into(),
+                        ));
+                        node.add_action(Action::Click);
+                        link_map.insert(id.0, uri.to_string());
+                        links.push((id, node));
+                    };
+                    for (col, cell) in row.iter().enumerate() {
+                        match (&run_start, &cell.hyperlink) {
+                            (Some((_, uri)), Some(cell_uri)) if uri == cell_uri => {}
+                            (Some((start, uri)), _) => {
+                                flush(&mut links, &mut counter, *start, col, uri, row_idx, row, &mut link_map);
+                                run_start = cell.hyperlink.clone().map(|u| (col, u));
+                            }
+                            (None, Some(_)) => {
+                                run_start = cell.hyperlink.clone().map(|u| (col, u));
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    if let Some((start, uri)) = &run_start {
+                        flush(&mut links, &mut counter, *start, row.len(), uri, row_idx, row, &mut link_map);
+                    }
+                }
+                pane_links.push((NodeId(base), links));
+            }
+        }
+        self.link_targets = link_map;
         let Some(adapter) = self.access.as_mut() else {
             return;
         };
@@ -2152,8 +2232,48 @@ impl App<'_> {
                 terminal.set_children(children);
                 nodes.push((terminal_id, terminal));
                 root_children.push(terminal_id);
+                let eff_scroll_info = if pane.session.tmux_name.is_some() {
+                    (pane.tmux_hist > 0).then_some((pane.tmux_hist, pane.tmux_scroll))
+                } else if snapshot.history_size > 0 {
+                    Some((snapshot.history_size, snapshot.scroll_offset))
+                } else {
+                    None
+                };
+                if let Some((eh, es)) = eff_scroll_info {
+                    let (track, _thumb) = renderer::scrollbar_rects(
+                        rx,
+                        ry,
+                        snapshot.cols,
+                        snapshot.rows,
+                        eh,
+                        es,
+                        cell_w,
+                        cell_h,
+                    );
+                    let mut sb = Node::new(Role::ScrollBar);
+                    sb.set_bounds(Rect::new(
+                        track.0.into(),
+                        track.1.into(),
+                        (track.0 + track.2).into(),
+                        (track.1 + track.3).into(),
+                    ));
+                    let total = (snapshot.rows + eh) as f64;
+                    sb.set_numeric_value((eh - es) as f64 / total * 100.0);
+                    sb.set_min_numeric_value(0.0);
+                    sb.set_max_numeric_value(100.0);
+                    sb.set_orientation(accesskit::Orientation::Vertical);
+                    let sb_id = NodeId(base | 0x9000);
+                    nodes.push((sb_id, sb));
+                    root_children.push(sb_id);
+                }
                 if pane_idx == focused {
                     focus_node = Some(terminal_id);
+                }
+            }
+            for (_, links) in &pane_links {
+                for (link_id, node) in links {
+                    nodes.push((*link_id, node.clone()));
+                    root_children.push(*link_id);
                 }
             }
             let mut status = Node::new(Role::Label);
@@ -2198,7 +2318,157 @@ impl App<'_> {
         }
     }
 
+    fn tmux_query_pane(name: &str) -> Option<(usize, usize, bool)> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("tmux")
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                name,
+                "#{history_size} #{scroll_position} #{pane_in_mode}",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            match child.try_wait().ok()? {
+                Some(_) => break,
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+        let mut out = String::new();
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        let toks: Vec<&str> = out.split_whitespace().collect();
+        let hist: usize = toks.first()?.parse().ok()?;
+        let (scroll, in_mode) = match toks.as_slice() {
+            [_, s, m] => (s.parse().unwrap_or(0), *m == "1"),
+            [_, m] => (0, *m == "1"),
+            _ => (0, false),
+        };
+        Some((hist, scroll, in_mode))
+    }
+
+    fn tmux_run(args: &[String]) {
+        let _ = std::process::Command::new("tmux")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    /// Scroll a tmux-backed pane to an absolute copy-mode scroll position
+    /// (0 = live bottom), entering copy mode when needed and leaving it
+    /// again when the target is the bottom.
+    fn tmux_scroll_to(&mut self, pane_idx: usize, target: usize) {
+        let tab_idx = self.active;
+        let (name, in_mode, current) = {
+            let pane = &self.tabs[tab_idx].panes[pane_idx];
+            let Some(name) = pane.session.tmux_name.clone() else {
+                return;
+            };
+            (name, pane.tmux_in_mode, pane.tmux_scroll)
+        };
+        let target = target.min(self.tabs[tab_idx].panes[pane_idx].tmux_hist);
+        let mut args: Vec<String> = Vec::new();
+        if !in_mode {
+            args.extend(["copy-mode".to_string(), "-t".to_string(), name.clone(), ";".to_string()]);
+        }
+        let delta = target as i64 - current as i64;
+        let key = if delta > 0 { "scroll-up" } else { "scroll-down" };
+        for _ in 0..delta.unsigned_abs().min(500) {
+            args.extend([
+                "send-keys".to_string(),
+                "-t".to_string(),
+                name.clone(),
+                "-X".to_string(),
+                key.to_string(),
+                ";".to_string(),
+            ]);
+        }
+        if args.last().is_some_and(|a| a == ";") {
+            args.pop();
+        }
+        if !args.is_empty() {
+            Self::tmux_run(&args);
+        }
+        if target == 0 && delta < 0 {
+            Self::tmux_run(&[
+                "send-keys".to_string(),
+                "-t".to_string(),
+                name.clone(),
+                "Escape".to_string(),
+            ]);
+            self.tabs[tab_idx].panes[pane_idx].tmux_in_mode = false;
+        } else {
+            self.tabs[tab_idx].panes[pane_idx].tmux_in_mode = in_mode || target > 0 || delta != 0;
+        }
+        self.tabs[tab_idx].panes[pane_idx].tmux_scroll = target;
+        self.tabs[tab_idx].panes[pane_idx].tmux_last_query = std::time::Instant::now();
+        self.refresh();
+    }
+
+    fn tmux_exit_copy_mode(&mut self, pane_idx: usize) {
+        let tab_idx = self.active;
+        let Some(name) = self.tabs[tab_idx].panes[pane_idx].session.tmux_name.clone() else {
+            return;
+        };
+        if !self.tabs[tab_idx].panes[pane_idx].tmux_in_mode {
+            return;
+        }
+        Self::tmux_run(&[
+            "send-keys".to_string(),
+            "-t".to_string(),
+            name,
+            "Escape".to_string(),
+        ]);
+        self.tabs[tab_idx].panes[pane_idx].tmux_in_mode = false;
+        self.tabs[tab_idx].panes[pane_idx].tmux_scroll = 0;
+    }
+
+    fn tmux_page_scroll(&mut self, pane_idx: usize, up: bool) {
+        let tab_idx = self.active;
+        let (name, in_mode) = {
+            let pane = &self.tabs[tab_idx].panes[pane_idx];
+            let Some(name) = pane.session.tmux_name.clone() else {
+                return;
+            };
+            (name, pane.tmux_in_mode)
+        };
+        let mut args: Vec<String> = Vec::new();
+        if !in_mode {
+            args.extend(["copy-mode".to_string(), "-t".to_string(), name.clone(), ";".to_string()]);
+        }
+        args.extend([
+            "send-keys".to_string(),
+            "-t".into(),
+            name,
+            if up { "PageUp".to_string() } else { "PageDown".to_string() },
+        ]);
+        Self::tmux_run(&args);
+        self.tabs[tab_idx].panes[pane_idx].tmux_in_mode = true;
+        self.refresh();
+    }
+
     fn scroll(&mut self, delta: isize) {
+        let pane_idx = self.tabs[self.active].focused;
+        if self.tabs[self.active].panes[pane_idx].session.tmux_name.is_some() {
+            let pane = &self.tabs[self.active].panes[pane_idx];
+            let target = (pane.tmux_scroll as isize + delta)
+                .clamp(0, pane.tmux_hist as isize) as usize;
+            self.tmux_scroll_to(pane_idx, target);
+            return;
+        }
         let next = self.tabs[self.active]
             .focused_pane()
             .scroll_offset
@@ -2279,6 +2549,25 @@ impl App<'_> {
                 release,
             ));
         }
+    }
+
+    fn open_hyperlink_at_pointer(&mut self) -> bool {
+        let Some((col, row)) = self.pointer_cell(false) else {
+            return false;
+        };
+        let pane = self.tabs[self.active].focused_pane();
+        let Some(uri) = pane
+            .engine
+            .snapshot(pane.scroll_offset)
+            .lines
+            .get(row)
+            .and_then(|line| line.get(col))
+            .and_then(|cell| cell.hyperlink.clone())
+        else {
+            return false;
+        };
+        open_hyperlink(&uri);
+        true
     }
 
     fn copy(&mut self) {
@@ -2378,9 +2667,9 @@ impl App<'_> {
                 }
                 EngineEvent::ColorRequest { index, format } => {
                     let rgb = match index {
-                        256 => DEFAULT_FG,
-                        257 => DEFAULT_BG,
-                        258 => CURSOR_COLOR,
+                        256 => self.config.theme.fg,
+                        257 => self.config.theme.bg,
+                        258 => self.config.theme.cursor,
                         _ => resolve_color(Color::Indexed(index.min(255) as u8)),
                     };
                     pane.session.write(format.call(rgb).as_bytes());
@@ -2442,6 +2731,24 @@ impl ApplicationHandler<Event> for App<'_> {
         while tab_idx < self.tabs.len() {
             let mut exited_pane: Option<usize> = None;
             for pane_idx in 0..self.tabs[tab_idx].panes.len() {
+                if self.tabs[tab_idx].panes[pane_idx].session.tmux_name.is_some()
+                    && self.tabs[tab_idx].panes[pane_idx].tmux_last_query.elapsed()
+                        >= std::time::Duration::from_millis(250)
+                {
+                    let name = self.tabs[tab_idx].panes[pane_idx]
+                        .session
+                        .tmux_name
+                        .clone()
+                        .unwrap();
+                    if let Some((hist, scroll, in_mode)) = Self::tmux_query_pane(&name) {
+                        let pane = &mut self.tabs[tab_idx].panes[pane_idx];
+                        pane.tmux_hist = hist;
+                        pane.tmux_scroll = scroll;
+                        pane.tmux_in_mode = in_mode;
+                    }
+                    self.tabs[tab_idx].panes[pane_idx].tmux_last_query =
+                        std::time::Instant::now();
+                }
                 let mut pane_exited = false;
                 // Bound work per pane so heavy output cannot starve input.
                 for _ in 0..16 {
@@ -2515,6 +2822,8 @@ impl ApplicationHandler<Event> for App<'_> {
                 };
                 if let Some(button) = button {
                     self.activate_bar_button(button);
+                } else if let Some(uri) = self.link_targets.get(&request.target_node.0).cloned() {
+                    open_hyperlink(&uri);
                 } else if request.target_node.0 >= PALETTE_BASE
                     && request.target_node.0 < PALETTE_BASE + self.palette.len() as u64
                 {
@@ -2674,6 +2983,15 @@ impl ApplicationHandler<Event> for App<'_> {
                             }
                         }
                         Key::Named(NamedKey::PageUp) => {
+                            let focused = self.tabs[self.active].focused;
+                            if self.tabs[self.active].panes[focused]
+                                .session
+                                .tmux_name
+                                .is_some()
+                            {
+                                self.tmux_page_scroll(focused, true);
+                                return;
+                            }
                             if !self.tabs[self.active]
                                 .focused_pane()
                                 .engine
@@ -2686,6 +3004,15 @@ impl ApplicationHandler<Event> for App<'_> {
                             }
                         }
                         Key::Named(NamedKey::PageDown) => {
+                            let focused = self.tabs[self.active].focused;
+                            if self.tabs[self.active].panes[focused]
+                                .session
+                                .tmux_name
+                                .is_some()
+                            {
+                                self.tmux_page_scroll(focused, false);
+                                return;
+                            }
                             if !self.tabs[self.active]
                                 .focused_pane()
                                 .engine
@@ -2766,6 +3093,12 @@ impl ApplicationHandler<Event> for App<'_> {
                         _ => {}
                     }
                 }
+                {
+                    let focused = self.tabs[self.active].focused;
+                    if self.tabs[self.active].panes[focused].tmux_in_mode {
+                        self.tmux_exit_copy_mode(focused);
+                    }
+                }
                 if let Some(bytes) = input_bytes(
                     &event,
                     self.modifiers,
@@ -2787,7 +3120,49 @@ impl ApplicationHandler<Event> for App<'_> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
-                if let Some((d, offset)) = &self.divider_drag {
+                if let Some((pane_idx, grab)) = self.scrollbar_drag {
+                    let (rects, _) = self.pane_layout(self.active);
+                    if let Some(&(_, rx, ry, _, _)) =
+                        rects.iter().find(|(i, ..)| *i == pane_idx)
+                    {
+                        let scale = self
+                            .renderer
+                            .as_ref()
+                            .expect("window initialized")
+                            .window
+                            .scale_factor();
+                        let (cell_w, cell_h) = renderer::cell_size(&self.font, scale);
+                        let (is_tmux, history, rows, cols, cur_scroll) = {
+                            let pane = &self.tabs[self.active].panes[pane_idx];
+                            if pane.session.tmux_name.is_some() {
+                                (true, pane.tmux_hist, pane.engine.rows(), pane.engine.columns(), pane.tmux_scroll)
+                            } else {
+                                (false, pane.engine.history_size(), pane.engine.rows(), pane.engine.columns(), pane.scroll_offset)
+                            }
+                        };
+                        let (track, thumb) = renderer::scrollbar_rects(
+                            rx,
+                            ry,
+                            cols,
+                            rows,
+                            history,
+                            cur_scroll,
+                            cell_w,
+                            cell_h,
+                        );
+                        let span = (track.3 - thumb.3).max(1.0);
+                        let frac = ((position.y - grab - f64::from(track.1)) / f64::from(span)).clamp(0.0, 1.0);
+                        let total = rows + history;
+                        let scroll =
+                            (history as f64 - frac * total as f64).round().clamp(0.0, history as f64) as usize;
+                        if is_tmux {
+                            self.tmux_scroll_to(pane_idx, scroll);
+                        } else {
+                            self.tabs[self.active].panes[pane_idx].scroll_offset = scroll;
+                        }
+                        self.refresh();
+                    }
+                } else if let Some((d, offset)) = &self.divider_drag {
                     let ratio =
                         ((d.coordinate(position) - offset - d.origin) / d.span).clamp(0.15, 0.85);
                     let mut node = &mut self.tabs[self.active].tree;
@@ -2849,6 +3224,64 @@ impl ApplicationHandler<Event> for App<'_> {
                             }
                         }
                     }
+                    if let Some(pos) = self.pointer {
+                        let hit = self.tabs[self.active].focused;
+                        let (rects, _) = self.pane_layout(self.active);
+                        if let Some(&(_, rx, ry, _, _)) = rects.iter().find(|(i, ..)| *i == hit) {
+                            let pane = self.tabs[self.active].focused_pane();
+                            let (eff_hist, eff_scroll, is_tmux) =
+                                if pane.session.tmux_name.is_some() {
+                                    (pane.tmux_hist, pane.tmux_scroll, true)
+                                } else if pane.engine.history_size() > 0
+                                    && !pane.engine.on_alternate_screen()
+                                {
+                                    (pane.engine.history_size(), pane.scroll_offset, false)
+                                } else {
+                                    (0, 0, false)
+                                };
+                            if eff_hist > 0 {
+                                let scale = self
+                                    .renderer
+                                    .as_ref()
+                                    .expect("window initialized")
+                                    .window
+                                    .scale_factor();
+                                let (cell_w, cell_h) =
+                                    renderer::cell_size(&self.font, scale);
+                                let (track, thumb) = renderer::scrollbar_rects(
+                                    rx,
+                                    ry,
+                                    pane.engine.columns(),
+                                    pane.engine.rows(),
+                                    eff_hist,
+                                    eff_scroll,
+                                    cell_w,
+                                    cell_h,
+                                );
+                                let in_track = pos.x >= f64::from(track.0)
+                                    && pos.x < f64::from(track.0 + track.2)
+                                    && pos.y >= f64::from(track.1)
+                                    && pos.y < f64::from(track.1 + track.3);
+                                if in_track {
+                                    if pos.y >= f64::from(thumb.1) && pos.y < f64::from(thumb.1 + thumb.3) {
+                                        self.scrollbar_drag = Some((hit, pos.y - f64::from(thumb.1)));
+                                        if is_tmux {
+                                            self.tmux_scroll_to(hit, eff_scroll);
+                                        }
+                                    } else if is_tmux {
+                                        self.tmux_page_scroll(hit, pos.y < f64::from(thumb.1));
+                                    } else {
+                                        let rows = pane.engine.rows() as isize;
+                                        self.scroll(if pos.y < f64::from(thumb.1) { rows } else { -rows });
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if self.modifiers.control_key() && self.open_hyperlink_at_pointer() {
+                        return;
+                    }
                     if !self.tabs[self.active]
                         .focused_pane()
                         .engine
@@ -2866,6 +3299,11 @@ impl ApplicationHandler<Event> for App<'_> {
                     }
                 }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } if self.scrollbar_drag.take().is_some() => {}
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
@@ -2913,11 +3351,7 @@ impl ApplicationHandler<Event> for App<'_> {
                     for _ in 0..lines.unsigned_abs().min(16) {
                         self.report_mouse(button, false);
                     }
-                } else if !self.tabs[self.active]
-                    .focused_pane()
-                    .engine
-                    .on_alternate_screen()
-                {
+                } else {
                     self.scroll(lines);
                 }
             }
@@ -2942,7 +3376,7 @@ impl ApplicationHandler<Event> for App<'_> {
                         history_size: 0,
                         scroll_offset: 0,
                     };
-                    let mut draws = vec![(tab_snap, pad, pad, false)];
+                    let mut draws = vec![(tab_snap, pad, pad, false, None)];
                     let full_cols = usize::from(self.grid_size().cols);
                     match &self.mode {
                         Some(TopMode::Prompt { kind, text }) => {
@@ -2953,29 +3387,29 @@ impl ApplicationHandler<Event> for App<'_> {
                             let cursor = label.chars().count() + text.chars().count();
                             let row = self.text_row_snapshot(
                                 &shown,
-                                Rgb(38, 44, 82),
+                                self.config.theme.button_bg,
                                 full_cols,
                                 Some(cursor),
                             );
-                            draws.push((row, pad, pad + cell_h, false));
+                            draws.push((row, pad, pad + cell_h, false, None));
                         }
                         Some(TopMode::Search { query, .. }) => {
                             let shown = format!("Search: {query}");
                             let cursor = "Search: ".chars().count() + query.chars().count();
                             let row = self.text_row_snapshot(
                                 &shown,
-                                Rgb(38, 44, 82),
+                                self.config.theme.button_bg,
                                 full_cols,
                                 Some(cursor),
                             );
-                            draws.push((row, pad, pad + cell_h, false));
+                            draws.push((row, pad, pad + cell_h, false, None));
                         }
                         Some(TopMode::Palette { selected }) => {
                             for (i, item) in self.palette.iter().enumerate() {
                                 let bg = if i == *selected {
-                                    Rgb(56, 77, 94)
+                                    self.config.theme.tab_active_bg
                                 } else {
-                                    Rgb(35, 40, 54)
+                                    self.config.theme.palette_bg
                                 };
                                 let text = if i == *selected {
                                     format!("> {item}")
@@ -2983,7 +3417,7 @@ impl ApplicationHandler<Event> for App<'_> {
                                     format!("  {item}")
                                 };
                                 let row = self.text_row_snapshot(&text, bg, full_cols, None);
-                                draws.push((row, pad, pad + cell_h * (1.0 + i as f32), false));
+                                draws.push((row, pad, pad + cell_h * (1.0 + i as f32), false, None));
                             }
                         }
                         None => {}
@@ -2992,20 +3426,28 @@ impl ApplicationHandler<Event> for App<'_> {
                         let (cell_w, cell_h) = renderer::cell_size(&self.font, scale);
                         let label = self.text_row_snapshot(
                             &format!("Pane {}", order + 1),
-                            Rgb(35, 40, 54),
+                            self.config.theme.palette_bg,
                             (*w / cell_w).floor().max(1.0) as usize,
                             None,
                         );
-                        draws.push((label, *x, *y - cell_h, false));
+                        draws.push((label, *x, *y - cell_h, false, None));
                         let pane = &self.tabs[self.active].panes[*idx];
                         let mut snap = pane.engine.snapshot(pane.scroll_offset);
+                        // Engine resolves named-default backgrounds to the
+                        // built-in palette; remap them to the theme bg so
+                        // the whole cell area follows the theme.
+                        for cell in snap.lines.iter_mut().flatten() {
+                            if cell.bg == DEFAULT_BG {
+                                cell.bg = self.config.theme.bg;
+                            }
+                        }
                         if *idx != self.tabs[self.active].focused {
                             snap.cursor = None;
                         }
                         if let Some((a, b)) = pane.selection {
                             for cell in snap.lines.iter_mut().flatten() {
                                 if (a.min(b)..a.max(b)).contains(&cell.offset) {
-                                    cell.bg = Rgb(67, 76, 94);
+                                    cell.bg = self.config.theme.selection_bg;
                                 }
                             }
                         }
@@ -3022,9 +3464,9 @@ impl ApplicationHandler<Event> for App<'_> {
                                         for (mi, &start) in matches.iter().enumerate() {
                                             if (start..start + qlen).contains(&cell.offset) {
                                                 cell.bg = if mi == *current {
-                                                    Rgb(200, 140, 40)
+                                                    self.config.theme.search_current_bg
                                                 } else {
-                                                    Rgb(120, 95, 30)
+                                                    self.config.theme.search_match_bg
                                                 };
                                             }
                                         }
@@ -3032,11 +3474,21 @@ impl ApplicationHandler<Event> for App<'_> {
                                 }
                             }
                         }
+                        let scroll_info = if pane.session.tmux_name.is_some() {
+                            (pane.tmux_hist > 0).then_some((pane.tmux_hist, pane.tmux_scroll))
+                        } else if pane.engine.history_size() > 0
+                            && !pane.engine.on_alternate_screen()
+                        {
+                            Some((pane.engine.history_size(), pane.scroll_offset))
+                        } else {
+                            None
+                        };
                         draws.push((
                             snap,
                             *x,
                             *y,
                             rects.len() > 1 && *idx == self.tabs[self.active].focused,
+                            scroll_info,
                         ));
                     }
                     (draws, scale)
@@ -3044,7 +3496,7 @@ impl ApplicationHandler<Event> for App<'_> {
                 let _ = scale;
                 let renderer = self.renderer.as_mut().expect("window initialized");
                 let dividers: Vec<_> = dividers.iter().map(|d| d.rect).collect();
-                match renderer.draw(&self.font, &self.face, &panes_draw, &dividers, self.dirty) {
+                match renderer.draw(&self.font, &self.face, &panes_draw, &dividers, &self.config.theme, self.dirty) {
                     Ok(true) => {
                         self.dirty = false;
                         if let Some(benchmark) = &mut self.latency {
@@ -3078,6 +3530,24 @@ impl ApplicationHandler<Event> for App<'_> {
             }
             _ => {}
         }
+    }
+}
+
+/// Open an OSC 8 hyperlink. Only http/https/file URIs without whitespace
+/// or control characters are passed through — URLs come from untrusted
+/// terminal output and must never reach a shell or arbitrary handler.
+fn open_hyperlink(url: &str) {
+    let ok_scheme =
+        url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://");
+    let clean = !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    if ok_scheme && clean {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    } else if std::env::var_os("PIBBLE_DEBUG").is_some() {
+        eprintln!("[pibble] hyperlink open refused (scheme/characters): {url:?}");
     }
 }
 

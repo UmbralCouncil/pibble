@@ -1,7 +1,7 @@
-%global cargo_version 0.1.5
+%global cargo_version 0.1.6
 
 Name:           pibble
-Version:        0.1.5
+Version:        0.1.6
 Release:        1%{?dist}
 Summary:        Accessibility-first terminal emulator
 
