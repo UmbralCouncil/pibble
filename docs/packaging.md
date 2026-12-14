@@ -105,5 +105,6 @@ ship.zsh --all-distros-pibble
 #             (source build), independent of the release assets
 ```
 
-Arch ARM64 may fail (stale ALARM mirrors, see below); the flow warns
-and ships whatever built.
+Arch ARM64 may fail (stale ALARM mirrors, see above). If a requested
+build fails, the release flow stops before publishing the Pibble release;
+it does not publish a partial distro set.
