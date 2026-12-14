@@ -34,6 +34,11 @@ Fixed; `rust-version = "1.85"` is now declared in `Cargo.toml`.
 
 ## Building each package
 
+Windows and macOS builds are deferred. They are not accepted by
+`packaging/build-all.sh` or included in the release flow. Re-enable those
+targets only after the PTY, frontend, rendering, accessibility, and native
+packaging paths have been implemented and validated on each platform.
+
 ```sh
 # NixOS / Nix (also: nix run .#default)
 nix build .#default
@@ -92,10 +97,10 @@ drives Pibble end-to-end (alongside UmbraStudio/Note/GWD):
 
 ```sh
 ship.zsh --all-distros-pibble
-# build: nix x86_64+aarch64, then ./packaging/build-all.sh (all 8 targets)
+# build: Nix x86_64+aarch64 and Linux distro packages (Debian, Fedora, Arch)
 # commit+pin: prompt for Pibble message + release number, commit, push,
-#             tag v<number>, gh release create with all artifacts attached
-#             (.deb/.rpm/.pkg.tar.zst + nix binaries as tar.zst per arch)
+#             tag v<number>, gh release create with Linux artifacts attached
+#             (.deb/.rpm/.pkg.tar.zst + Nix binaries as tar.zst per arch)
 # pin_in_umbra: Pibble is pinned in the UmbraOS flake by commit hash
 #             (source build), independent of the release assets
 ```
