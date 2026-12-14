@@ -49,6 +49,7 @@ pub enum SessionEvent {
 }
 
 pub struct Session {
+    pub tmux_name: Option<String>,
     input_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send>>>>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
@@ -105,7 +106,10 @@ fn find_on_path(name: &str, path_var: Option<&str>) -> PathBuf {
 pub fn resolve_shell(explicit: Option<&str>) -> PathBuf {
     resolve_shell_in(
         explicit,
-        std::env::var("SHELL").ok().as_deref(),
+        std::env::var("PIBBLE_SHELL")
+            .or_else(|_| std::env::var("SHELL"))
+            .ok()
+            .as_deref(),
         std::env::var("PATH").ok().as_deref(),
     )
 }
@@ -358,6 +362,7 @@ impl Session {
         }
 
         Ok(Self {
+            tmux_name: None,
             input_tx: Some(input_tx),
             killer,
             master,

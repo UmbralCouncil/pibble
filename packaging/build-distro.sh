@@ -32,8 +32,11 @@ build_debian() {
     set -eu
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq cargo rustc pkgconf libgtk-4-dev libpango1.0-dev \
-      libcairo2-dev libgdk-pixbuf-2.0-dev libgraphene-1.0-dev libatspi2.0-dev dpkg-dev
+    apt-get install -y -qq curl ca-certificates build-essential pkgconf \
+      libatspi2.0-dev dpkg-dev
+    curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+    sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.89.0
+    export PATH="/root/.cargo/bin:$PATH"
     cd /src
     cargo build --release --locked
     rm -rf /tmp/pkg && make install DESTDIR=/tmp/pkg PREFIX=/usr
@@ -46,11 +49,11 @@ Section: utils
 Priority: optional
 Architecture: $arch
 Maintainer: Pibble Contributors <taptsecd@proton.me>
-Depends: libgtk-4-1, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, libgraphene-1.0-0, libatspi2.0-0t64, libglib2.0-0, hicolor-icon-theme, tmux
+Depends: libatspi2.0-0t64, hicolor-icon-theme, tmux, dialog
 Homepage: https://github.com/UmbralCouncil/pibble
 Description: Accessibility-first terminal emulator
  Pibble is a GPU-accelerated, accessibility-first terminal emulator
- built with Rust and GTK 4, with a Pibble-owned terminal engine,
+ built with Rust, wgpu, and Vulkan/OpenGL, with a Pibble-owned terminal engine,
  AT-SPI accessible text, tabs/splits, and Lua actions.
 EOF
     dpkg-deb --build --root-owner-group /tmp/pkg "/out/pibble_${VERSION}_${arch}.deb"
@@ -64,8 +67,7 @@ build_fedora() {
   mkdir -p "$OUT/fedora"
   docker run --rm --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY ${PLATFORM:+--platform "$PLATFORM"} -e VERSION="$VERSION" -v "$PWD:/src" -v "$tarball:/tmp/pibble.tar.gz:ro" -v "$OUT/fedora:/out" fedora:42 sh -c '
     set -eu
-    dnf install -y -q cargo rust pkgconf gtk4-devel pango-devel cairo-devel \
-      gdk-pixbuf2-devel graphene-devel at-spi2-core-devel rpm-build make gcc tar gzip
+    dnf install -y -q cargo rust pkgconf at-spi2-core-devel rpm-build make gcc tar gzip
     mkdir -p /tmp/rpmbuild/SOURCES /tmp/rpmbuild/SPECS
     cp /tmp/pibble.tar.gz /tmp/rpmbuild/SOURCES/pibble-$VERSION.tar.gz
     cp /src/packaging/rpm/pibble.spec /tmp/rpmbuild/SPECS/
@@ -114,10 +116,10 @@ build_arch() {
     esac
     pacman-key --init >/dev/null 2>&1 || true
     pacman-key --populate archlinuxarm >/dev/null 2>&1 || true
-    pacman -Syu --disable-sandbox --noconfirm --needed base-devel cargo gtk4 pango cairo \
-      gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme tmux >/dev/null 2>&1 \
-      || pacman -Syu --disable-sandbox --noconfirm --needed base-devel cargo gtk4 pango cairo \
-      gdk-pixbuf2 graphene at-spi2-core glib2 pkgconf hicolor-icon-theme tmux >/dev/null
+    pacman -Syu --disable-sandbox --noconfirm --needed base-devel cargo \
+      at-spi2-core pkgconf hicolor-icon-theme tmux dialog >/dev/null 2>&1 \
+      || pacman -Syu --disable-sandbox --noconfirm --needed base-devel cargo \
+      at-spi2-core pkgconf hicolor-icon-theme tmux dialog >/dev/null
     useradd -m builder
     chown -R builder:builder /home/builder/.cargo 2>/dev/null || true
     mkdir -p /tmp/pkgbuild && tar -xzf /tmp/pibble.tar.gz -C /tmp/pkgbuild

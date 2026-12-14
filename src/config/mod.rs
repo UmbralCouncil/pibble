@@ -20,6 +20,8 @@ pub struct Config {
     pub clipboard_from_apps: bool,
     /// Optional SSH destination (`user@host`); when set, panes spawn
     /// `ssh <host>` in the PTY instead of a local shell.
+    pub ssh_ports: std::collections::BTreeMap<String, u16>,
+    pub ssh_profiles: std::collections::BTreeMap<String, String>,
     pub ssh_host: Option<String>,
     /// Optional Lua actions file (Phase 4). Same trust level as shell rc
     /// files: it is the user's own config code, not a sandbox boundary.
@@ -37,8 +39,19 @@ impl Default for Config {
             clipboard_from_apps: false,
             lua_actions: None,
             ssh_host: None,
+            ssh_profiles: Default::default(),
+            ssh_ports: Default::default(),
         }
     }
+}
+
+pub fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
 }
 
 impl Config {
@@ -85,6 +98,26 @@ impl Config {
                 "font" if !value.is_empty() => config.font = value.to_string(),
                 "shell" if !value.is_empty() => config.shell = Some(value.to_string()),
                 "lua_actions" if !value.is_empty() => config.lua_actions = Some(value.to_string()),
+                key if key.starts_with("profile.") && key.len() > 8 => {
+                    let name = &key[8..];
+                    let mut fields = value.split_whitespace();
+                    let host = fields.next().unwrap_or_default();
+                    let port = fields
+                        .next()
+                        .map(str::parse::<std::num::NonZeroU16>)
+                        .transpose();
+                    if let Ok(port) = port {
+                        if valid_host(host) && fields.next().is_none() {
+                            config.ssh_profiles.insert(name.into(), host.into());
+                            config.ssh_ports.remove(name);
+                            if let Some(port) = port {
+                                config.ssh_ports.insert(name.into(), port.get());
+                            }
+                            continue;
+                        }
+                    }
+                    eprintln!("pibble config: invalid SSH profile {name:?}");
+                }
                 "ssh" if !value.is_empty() => config.ssh_host = Some(value.to_string()),
                 "columns" => match value.parse::<u16>() {
                     Ok(v) if v > 0 => config.columns = v,

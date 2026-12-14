@@ -258,6 +258,17 @@ fn title_bell_clipboard_events_match_kinds() {
 }
 
 #[test]
+fn shortening_a_pane_keeps_the_prompt_visible() {
+    let mut e = new_pibble_engine(80, 40, 1000);
+    e.feed(b"shell$ ");
+    e.resize(80, 20);
+    let view = e.snapshot(0);
+    assert_eq!(view.lines[0][0].text, "s");
+    assert_eq!(view.cursor.map(|c| (c.col, c.row)), Some((7, 0)));
+    assert_eq!(view.history_size, 0);
+}
+
+#[test]
 fn resize_reflow_properties() {
     let mut e = new_pibble_engine(20, 5, 1000);
     let _ = e.feed(b"hello world this is a long line");

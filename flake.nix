@@ -7,32 +7,25 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      gtkInputs = pkgs: with pkgs; [
-        gtk4
-        glib
-        pango
-        cairo
-        gdk-pixbuf
-        graphene
-        at-spi2-core
-      ];
     in {
       packages = forAllSystems (pkgs: {
         # Phase 1 application (default).
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "pibble";
-          version = "0.1.3";
+          version = "0.1.4";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 makeWrapper ];
-          buildInputs = gtkInputs pkgs;
+          nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
+          buildInputs = with pkgs; [ wayland libxkbcommon ];
           postInstall = ''
             install -Dm644 assets/org.pibble.Pibble.desktop "$out/share/applications/org.pibble.Pibble.desktop"
             install -Dm644 assets/org.pibble.Pibble.png "$out/share/icons/hicolor/512x512/apps/org.pibble.Pibble.png"
             install -Dm644 assets/org.pibble.Pibble.png "$out/share/pixmaps/org.pibble.Pibble.png"
           '';
           postFixup = ''
-            wrapProgram "$out/bin/pibble" --prefix PATH : ${pkgs.tmux}/bin
+            wrapProgram "$out/bin/pibble" \
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.tmux pkgs.fontconfig pkgs.dialog ]} \
+              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (with pkgs; [ vulkan-loader libglvnd wayland libxkbcommon libx11 libxcursor libxi libxrandr ])}
           '';
           meta = {
             mainProgram = "pibble";
@@ -68,8 +61,9 @@
 
       devShells = forAllSystems (pkgs: {
         vulkan = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc fontconfig tmux ];
+          packages = with pkgs; [ cargo rustc fontconfig tmux dialog ];
           shellHook = ''
+            export PIBBLE_SHELL="${pkgs.bashInteractive}/bin/bash"
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath (with pkgs; [
               vulkan-loader wayland libxkbcommon libx11 libxcursor libxi libxrandr
             ])}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -86,11 +80,6 @@
             clippy
             tmux
             pkg-config
-            gtk4
-            glib
-            pango
-            cairo
-            gdk-pixbuf
             at-spi2-core
             orca
             xdotool

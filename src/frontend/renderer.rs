@@ -236,6 +236,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    logo: wgpu::TextureView,
     frame: Option<Frame>,
     configured: bool,
 }
@@ -250,12 +251,7 @@ struct Frame {
 
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self, Box<dyn Error>> {
-        // Minimal hardware, maximal reach: try the preferred backend set
-        // (env WGPU_BACKEND overrides), then GL, then a forced software
-        // adapter (llvmpipe/lavapipe) so the terminal still renders on
-        // machines with no GPU driver at all.
-        let preferred =
-            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
+        let preferred = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN);
         let attempts = [
             (preferred, false),
             (wgpu::Backends::GL, false),
@@ -292,10 +288,11 @@ impl Renderer {
                 "pibble: no compatible adapter for backends {backends:?} (fallback={force_fallback})"
             );
         }
-        let (surface, adapter) = chosen.ok_or("no Vulkan/GL/software adapter supports this window")?;
+        let (surface, adapter) =
+            chosen.ok_or("no Vulkan/GL/software adapter supports this window")?;
         let info = adapter.get_info();
         eprintln!(
-            "Pibble preview adapter: {} ({:?}, {:?})",
+            "Pibble adapter: {} ({:?}, {:?})",
             info.name, info.backend, info.device_type
         );
 
@@ -341,7 +338,29 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
+        let logo = device
+            .create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("Pibble titlebar logo"),
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::default(),
+                include_bytes!("../../assets/titlebar-logo.rgba"),
+            )
+            .create_view(&Default::default());
         Ok(Self {
+            logo,
             window,
             surface,
             device,
@@ -394,6 +413,10 @@ impl Renderer {
             layout: &self.pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.logo),
+                },
+                wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(
                         &texture.create_view(&Default::default()),
@@ -423,6 +446,20 @@ impl Renderer {
         for &(dx, dy, dw, dh) in dividers {
             quads.push(solid_quad(dx, dy, dw, dh, size.width, size.height));
         }
+        let (cw, ch) = cell_size(font, scale);
+        let slot = super::BRAND_CELLS as f32 * cw;
+        let side = ch.min(slot);
+        let mut logo = solid_quad(
+            font_px + (slot - side) / 2.0,
+            font_px + (ch - side) / 2.0,
+            side,
+            side,
+            size.width,
+            size.height,
+        );
+        // Negative U coordinates select the full-color logo in the shader.
+        logo.uv = [-2.0, 0.0, -1.0, 1.0];
+        quads.push(logo);
         let vertices = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {

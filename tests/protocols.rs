@@ -72,9 +72,8 @@ fn osc133_split_across_feeds() {
 }
 
 #[test]
-#[cfg(feature = "gtk-ui")]
 fn osc133_drives_command_block_index() {
-    use pibble::app::command_blocks::CommandBlocks;
+    use pibble::command_blocks::CommandBlocks;
 
     let mut e = engine();
     let mut blocks = CommandBlocks::new();

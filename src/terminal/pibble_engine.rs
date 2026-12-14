@@ -1112,6 +1112,19 @@ fn reflow(
         }
     }
 
+    // When a split shortens the viewport, discard unused rows below the
+    // cursor before moving its line into scrollback.
+    while out.len().saturating_sub(new_rows) > new_cursor_abs
+        && out.last().is_some_and(|line| {
+            !line.wrapped
+                && line
+                    .cells
+                    .iter()
+                    .all(|cell| cell.c == ' ' && cell.zerowidth.is_empty() && !cell.spacer)
+        })
+    {
+        out.pop();
+    }
     let cap = new_rows + cap_extra;
     let dropped = out.len().saturating_sub(cap);
     if dropped > 0 {

@@ -1,7 +1,7 @@
-%global cargo_version 0.1.3
+%global cargo_version 0.1.4
 
 Name:           pibble
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        Accessibility-first terminal emulator
 
@@ -12,20 +12,15 @@ Source0:        https://github.com/UmbralCouncil/pibble/archive/refs/tags/v%{ver
 BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  pkgconf
-BuildRequires:  gtk4-devel
-BuildRequires:  pango-devel
-BuildRequires:  cairo-devel
-BuildRequires:  gdk-pixbuf2-devel
-BuildRequires:  graphene-devel
 BuildRequires:  at-spi2-core-devel
 BuildRequires:  make
-Requires:       gtk4
 Requires:       hicolor-icon-theme
 Requires:       tmux
+Requires:       dialog
 
 %description
 Pibble is a GPU-accelerated, accessibility-first terminal emulator
-built with Rust and GTK 4, with a Pibble-owned terminal engine,
+built with Rust, wgpu, and Vulkan/OpenGL, with a Pibble-owned terminal engine,
 AT-SPI accessible text, tabs/splits, and Lua actions.
 
 %prep

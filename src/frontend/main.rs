@@ -1,4 +1,6 @@
+mod lua;
 mod renderer;
+mod settings;
 
 use std::{
     error::Error,
@@ -35,7 +37,7 @@ use winit::{
     window::{Window, WindowId},
 };
 
-const TITLE: &str = "Pibble Vulkan preview";
+const TITLE: &str = "Pibble";
 const ROOT: NodeId = NodeId(0);
 const TAB_LIST: NodeId = NodeId(10_000);
 const NEW_TAB: NodeId = NodeId(10_001);
@@ -92,11 +94,30 @@ const PALETTE_ITEMS: &[&str] = &[
     "Copy",
     "Paste",
 ];
+const BRAND_CELLS: usize = 3;
 const TAB_CELLS: usize = 6;
 const SMOKE_MARKER: &str = "Pibble Vulkan PTY round trip";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut command: Vec<_> = std::env::args().skip(1).collect();
+    if command.as_slice() == ["config"] {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            return Ok(settings::edit()?);
+        }
+        // Desktop launchers and command runners have no interactive PTY.
+        // Host the same editor inside a Pibble pane in that case.
+        command.insert(
+            0,
+            std::env::current_exe()?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "Pibble executable path is not valid UTF-8")?,
+        );
+    }
+    if command.as_slice() == ["--ssh-picker"] {
+        return Ok(settings::connect()?);
+    }
     let smoke_test = command.as_slice() == ["--smoke-test"];
     if smoke_test || command.first().is_some_and(|arg| arg == "--") {
         command.remove(0);
@@ -110,9 +131,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
-            return Err(
-                "usage: vulkan-preview --session NAME (letters, digits, _ and - only)".into(),
-            );
+            return Err("usage: pibble --session NAME (letters, digits, _ and - only)".into());
         }
         let name = command.remove(1);
         command = ["tmux", "new-session", "-A", "-s"]
@@ -125,20 +144,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     let config = Config::load();
     let path = match std::env::var_os("PIBBLE_PREVIEW_FONT") {
         Some(path) => PathBuf::from(path),
-        None => find_preview_font()?,
+        None => configured_font(&config.font)?,
     };
     let font_bytes = std::fs::read(path)?;
     let face =
         rustybuzz::Face::from_slice(&font_bytes, 0).ok_or("could not open font for shaping")?;
     let font = Font::from_bytes(font_bytes.as_slice(), FontSettings::default())?;
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
+    let lua = config
+        .lua_actions
+        .as_deref()
+        .and_then(|path| match lua::Actions::load(path) {
+            Ok(actions) => Some(actions),
+            Err(e) => {
+                eprintln!("pibble: Lua actions {path}: {e}");
+                None
+            }
+        });
+    let mut palette: Vec<String> = PALETTE_ITEMS.iter().map(|s| s.to_string()).collect();
+    if let Some(actions) = &lua {
+        palette.extend(actions.names.iter().map(|n| format!("Lua: {n}")));
+    }
     let mut app = App {
+        lua,
+        palette,
         font,
         face,
         tabs: Vec::new(),
         active: 0,
         next_tab_id: 1,
         next_pane_id: 1,
+        next_session: 1,
         restoring: false,
         mode: None,
         config,
@@ -154,6 +190,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         proxy: event_loop.create_proxy(),
         clipboard: Clipboard::new().ok(),
         pointer: None,
+        divider_drag: None,
         dragging: false,
         reported_button: None,
     };
@@ -161,37 +198,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     app.error.map_or(Ok(()), Err)
 }
 
-/// Prefer an installed Nerd Font so prompt symbols and powerline glyphs work
-/// out of the box. `PIBBLE_PREVIEW_FONT` remains the authoritative override.
-fn find_preview_font() -> Result<PathBuf, Box<dyn Error>> {
-    let nerd = Command::new("fc-match")
-        .args(["-f", "%{family}\n%{file}", "Nerd Font"])
-        .output()?;
-    if nerd.status.success() && !nerd.stdout.is_empty() {
-        let text = String::from_utf8(nerd.stdout)?;
-        let mut lines = text.lines();
-        if lines
-            .next()
-            .is_some_and(|family| family.to_ascii_lowercase().contains("nerd"))
-        {
-            if let Some(file) = lines.next() {
-                let candidate = PathBuf::from(file);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
-        }
-    }
+/// Accept a family name or the existing config form "Family Name 12".
+fn configured_font(description: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let description = description.trim();
+    let family = description
+        .rsplit_once(char::is_whitespace)
+        .filter(|(_, suffix)| suffix.parse::<f32>().is_ok())
+        .map_or(description, |(family, _)| family.trim_end());
     let output = Command::new("fc-match")
-        .args(["-f", "%{file}", "monospace"])
+        .args(["-f", "%{file}", "--", family])
         .output()?;
     if !output.status.success() || output.stdout.is_empty() {
-        return Err("fc-match did not find a monospace font".into());
+        return Err("fc-match could not resolve the configured font".into());
     }
     Ok(PathBuf::from(String::from_utf8(output.stdout)?))
 }
 
 struct App<'font> {
+    lua: Option<lua::Actions>,
+    palette: Vec<String>,
     font: Font,
     face: rustybuzz::Face<'font>,
     config: Config,
@@ -200,6 +225,7 @@ struct App<'font> {
     active: usize,
     next_tab_id: u32,
     next_pane_id: u64,
+    next_session: u64,
     restoring: bool,
     mode: Option<TopMode>,
     renderer: Option<Renderer>,
@@ -213,6 +239,7 @@ struct App<'font> {
     proxy: EventLoopProxy<Event>,
     clipboard: Option<Clipboard>,
     pointer: Option<PhysicalPosition<f64>>,
+    divider_drag: Option<(Divider, f32)>,
     dragging: bool,
     reported_button: Option<u32>,
 }
@@ -221,6 +248,7 @@ struct App<'font> {
 /// to MAX_PANES_PER_TAB of these in a split tree (mirrors the GSK app's
 /// limits in src/app/mod.rs: depth <= 2, panes <= 3).
 struct Pane {
+    blocks: pibble::command_blocks::CommandBlocks,
     id: u64,
     engine: Box<dyn TerminalEngine>,
     session: Session,
@@ -243,6 +271,24 @@ enum PaneTree {
 const MAX_PANE_DEPTH: usize = 2;
 const MAX_PANES_PER_TAB: usize = 3;
 const DIVIDER_PX: f32 = 6.0;
+
+struct Divider {
+    rect: (f32, f32, f32, f32),
+    path: Vec<bool>,
+    horizontal: bool,
+    origin: f32,
+    span: f32,
+}
+
+impl Divider {
+    fn coordinate(&self, pos: PhysicalPosition<f64>) -> f32 {
+        if self.horizontal {
+            pos.x as f32
+        } else {
+            pos.y as f32
+        }
+    }
+}
 
 struct Tab {
     id: u32,
@@ -425,6 +471,12 @@ impl App<'_> {
         window.set_visible(true);
         self.renderer = Some(pollster::block_on(Renderer::new(window))?);
         let size = self.grid_size();
+        if !self.smoke_test && self.command.is_empty() {
+            self.load_saved_workspace(None, size);
+            if !self.tabs.is_empty() {
+                return Ok(());
+            }
+        }
         let session = if self.smoke_test {
             Session::spawn_with(
                 Path::new("sh"),
@@ -458,16 +510,52 @@ impl App<'_> {
         Ok(())
     }
 
-    fn spawn_shell(&self, size: TextAreaSize) -> std::io::Result<Session> {
-        if let Some(host) = &self.config.ssh_host {
-            Session::spawn_with(Path::new("ssh"), &["--", host], size.cols, size.rows)
+    fn spawn_shell(&mut self, size: TextAreaSize) -> std::io::Result<Session> {
+        let shell = pibble::pty::resolve_shell(self.config.shell.as_deref());
+        if let Some(host) = self.config.ssh_host.clone() {
+            self.spawn_persistent(Path::new("ssh"), &["--", &host], size, None)
         } else {
-            Session::spawn_shell(self.config.shell.as_deref(), size.cols, size.rows)
+            self.spawn_persistent(&shell, &[], size, None)
         }
+    }
+
+    fn spawn_persistent(
+        &mut self,
+        program: &Path,
+        args: &[&str],
+        size: TextAreaSize,
+        saved: Option<&str>,
+    ) -> std::io::Result<Session> {
+        let name = saved.map(str::to_owned).unwrap_or_else(|| {
+            self.next_session += 1;
+            format!(
+                "pibble-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+                self.next_session
+            )
+        });
+        // tmux accepts separate command arguments without shell interpolation.
+        let mut owned = vec![
+            "new-session".to_string(),
+            "-A".into(),
+            "-s".into(),
+            name.clone(),
+            program.to_string_lossy().into_owned(),
+        ];
+        owned.extend(args.iter().map(|s| s.to_string()));
+        let refs: Vec<_> = owned.iter().map(String::as_str).collect();
+        let mut session = Session::spawn_with(Path::new("tmux"), &refs, size.cols, size.rows)?;
+        session.tmux_name = Some(name);
+        Ok(session)
     }
 
     fn make_pane(&mut self, session: Session, size: TextAreaSize) -> Pane {
         let pane = Pane {
+            blocks: Default::default(),
             id: self.next_pane_id,
             engine: new_engine(size.cols, size.rows, self.config.scrollback),
             session,
@@ -569,7 +657,7 @@ impl App<'_> {
     fn overlay_rows(&self) -> usize {
         match &self.mode {
             None => 0,
-            Some(TopMode::Palette { .. }) => PALETTE_ITEMS.len(),
+            Some(TopMode::Palette { .. }) => self.palette.len(),
             Some(TopMode::Prompt { .. } | TopMode::Search { .. }) => 1,
         }
     }
@@ -589,10 +677,7 @@ impl App<'_> {
         }
     }
 
-    fn pane_layout(
-        &self,
-        tab_idx: usize,
-    ) -> (Vec<(usize, f32, f32, f32, f32)>, Vec<(f32, f32, f32, f32)>) {
+    fn pane_layout(&self, tab_idx: usize) -> (Vec<(usize, f32, f32, f32, f32)>, Vec<Divider>) {
         let window = &self.renderer.as_ref().expect("window initialized").window;
         let scale = window.scale_factor();
         let pad = renderer::font_px(scale);
@@ -607,7 +692,8 @@ impl App<'_> {
             w: f32,
             h: f32,
             panes: &mut Vec<(usize, f32, f32, f32, f32)>,
-            dividers: &mut Vec<(f32, f32, f32, f32)>,
+            dividers: &mut Vec<Divider>,
+            path: &mut Vec<bool>,
         ) {
             match tree {
                 PaneTree::Leaf(i) => panes.push((*i, x, y, w, h)),
@@ -620,8 +706,17 @@ impl App<'_> {
                     if *horizontal {
                         let avail = (w - DIVIDER_PX).max(0.0);
                         let fw = avail * ratio;
-                        dividers.push((x + fw, y, DIVIDER_PX, h));
-                        walk(first, x, y, fw, h, panes, dividers);
+                        dividers.push(Divider {
+                            rect: (x + fw, y, DIVIDER_PX, h),
+                            path: path.clone(),
+                            horizontal: *horizontal,
+                            origin: x,
+                            span: avail,
+                        });
+                        path.push(false);
+                        walk(first, x, y, fw, h, panes, dividers, path);
+                        path.pop();
+                        path.push(true);
                         walk(
                             second,
                             x + fw + DIVIDER_PX,
@@ -630,12 +725,23 @@ impl App<'_> {
                             h,
                             panes,
                             dividers,
+                            path,
                         );
+                        path.pop();
                     } else {
                         let avail = (h - DIVIDER_PX).max(0.0);
                         let fh = avail * ratio;
-                        dividers.push((x, y + fh, w, DIVIDER_PX));
-                        walk(first, x, y, w, fh, panes, dividers);
+                        dividers.push(Divider {
+                            rect: (x, y + fh, w, DIVIDER_PX),
+                            path: path.clone(),
+                            horizontal: *horizontal,
+                            origin: y,
+                            span: avail,
+                        });
+                        path.push(false);
+                        walk(first, x, y, w, fh, panes, dividers, path);
+                        path.pop();
+                        path.push(true);
                         walk(
                             second,
                             x,
@@ -644,7 +750,9 @@ impl App<'_> {
                             avail - fh,
                             panes,
                             dividers,
+                            path,
                         );
+                        path.pop();
                     }
                 }
             }
@@ -657,8 +765,22 @@ impl App<'_> {
             f32::from(full.rows) * cell_h,
             &mut panes,
             &mut dividers,
+            &mut Vec::new(),
         );
+        for (_, _, y, _, h) in &mut panes {
+            *y += cell_h;
+            *h = (*h - cell_h).max(cell_h);
+        }
         (panes, dividers)
+    }
+
+    fn divider_at(&self, pos: PhysicalPosition<f64>) -> Option<Divider> {
+        let (_, dividers) = self.pane_layout(self.active);
+        dividers.into_iter().find(|d| {
+            let (x, y, w, h) = d.rect;
+            let (px, py) = (pos.x as f32, pos.y as f32);
+            d.span > 0.0 && px >= x && px < x + w && py >= y && py < y + h
+        })
     }
 
     fn resize_tab_panes(&mut self, tab_idx: usize) {
@@ -979,7 +1101,7 @@ impl App<'_> {
             let prefix = &full_path[..depth];
             if horiz_at(&tab.tree, prefix) == Some(want_horizontal) {
                 if let Some(ratio) = ratio_at(&mut tab.tree, prefix) {
-                    let in_first = !full_path[depth];
+                    let in_first = !full_path[depth - 1];
                     let step = if dx + dy > 0 { 0.05 } else { -0.05 };
                     let delta = if in_first { step } else { -step };
                     *ratio = (*ratio + delta).clamp(0.15, 0.85);
@@ -1026,6 +1148,11 @@ impl App<'_> {
             let leaves = tab.leaves();
             let focus_pos = leaves.iter().position(|&l| l == tab.focused).unwrap_or(0);
             content.push_str(&format!("focus{i}={focus_pos}\n"));
+            for (pos, &leaf) in leaves.iter().enumerate() {
+                if let Some(name) = &tab.panes[leaf].session.tmux_name {
+                    content.push_str(&format!("session{i}_{pos}={name}\n"));
+                }
+            }
         }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1133,19 +1260,38 @@ impl App<'_> {
         // config, app is unusable anyway).
         let mut first = first_session;
         let mut built: Vec<Tab> = Vec::new();
-        for (tree, leaf_count, focus_pos) in saved {
+        for (tab_index, (tree, leaf_count, focus_pos)) in saved.into_iter().enumerate() {
             let mut panes = Vec::new();
             for leaf in 0..leaf_count {
-                let session = match first.take() {
-                    Some(session) => session,
-                    None => match self.spawn_shell(size) {
+                let key = format!("session{tab_index}_{leaf}=");
+                let saved_name = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&key))
+                    .filter(|name| {
+                        name.starts_with("pibble-")
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    });
+                let session = if let Some(name) = saved_name {
+                    let shell = pibble::pty::resolve_shell(self.config.shell.as_deref());
+                    match self.spawn_persistent(&shell, &[], size, Some(name)) {
                         Ok(session) => session,
                         Err(error) => {
-                            eprintln!("pibble: could not restore pane shell: {error}");
-                            self.restoring = false;
+                            eprintln!("pibble: restore {name}: {error}");
                             return first;
                         }
-                    },
+                    }
+                } else {
+                    match first.take() {
+                        Some(session) => session,
+                        None => match self.spawn_shell(size) {
+                            Ok(session) => session,
+                            Err(error) => {
+                                eprintln!("pibble: could not restore pane shell: {error}");
+                                self.restoring = false;
+                                return first;
+                            }
+                        },
+                    }
                 };
                 panes.push(self.make_pane(session, size));
                 let _ = leaf;
@@ -1195,7 +1341,7 @@ impl App<'_> {
 
     fn visible_tabs(&self) -> Range<usize> {
         let columns = usize::from(self.grid_size().cols);
-        let count = ((columns.saturating_sub(3)) / TAB_CELLS)
+        let count = ((columns.saturating_sub(BRAND_CELLS + 3)) / TAB_CELLS)
             .max(1)
             .min(self.tabs.len());
         let first = self
@@ -1281,6 +1427,7 @@ impl App<'_> {
                 offset: 0,
             }));
         };
+        label(&" ".repeat(BRAND_CELLS), DEFAULT_BG);
         for index in self.visible_tabs() {
             let bg = if index == self.active {
                 Rgb(56, 77, 94)
@@ -1333,14 +1480,23 @@ impl App<'_> {
 
     fn ssh_tab(&mut self, host: &str) {
         let size = self.grid_size();
-        match Session::spawn_with(Path::new("ssh"), &["--", host], size.cols, size.rows) {
+        match self.spawn_persistent(Path::new("ssh"), &["--", host], size, None) {
             Ok(session) => self.push_tab(session, size),
             Err(error) => eprintln!("pibble: could not open SSH tab: {error}"),
         }
     }
 
     fn ssh_button(&mut self) {
-        if let Some(host) = self.config.ssh_host.clone() {
+        let config = Config::load();
+        if !config.ssh_profiles.is_empty() {
+            let size = self.grid_size();
+            match std::env::current_exe()
+                .and_then(|exe| self.spawn_persistent(&exe, &["--ssh-picker"], size, None))
+            {
+                Ok(session) => self.push_tab(session, size),
+                Err(error) => eprintln!("pibble: could not open SSH picker: {error}"),
+            }
+        } else if let Some(host) = config.ssh_host {
             self.ssh_tab(&host);
         } else {
             self.mode = Some(TopMode::Prompt {
@@ -1453,7 +1609,79 @@ impl App<'_> {
             10 => self.ssh_button(),
             11 => self.copy(),
             12 => self.paste(),
-            _ => {}
+            _ => {
+                if let Some(lua) = &self.lua {
+                    if let Some(name) = lua.names.get(idx - PALETTE_ITEMS.len()) {
+                        let tab = &self.tabs[self.active];
+                        if let Err(e) = lua.call(
+                            name,
+                            self.active,
+                            self.tabs.len(),
+                            tab.leaves().iter().position(|&i| i == tab.focused).unwrap_or(0),
+                            tab.panes.len(),
+                            &tab.title,
+                        ) {
+                            eprintln!("pibble: Lua action {name}: {e}");
+                        }
+                        self.apply_lua(event_loop);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_lua(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(lua) = &self.lua else { return };
+        for action in lua.pending.take() {
+            if self.tabs.is_empty() {
+                break;
+            }
+            match action {
+                lua::Command::SelectTab(i) => {
+                    if i < self.tabs.len() {
+                        self.select_tab(i);
+                    }
+                }
+                lua::Command::FocusPane(i) => {
+                    if let Some(&pane) = self.tabs[self.active].leaves().get(i) {
+                        self.focus_pane(self.active, pane);
+                    }
+                }
+                lua::Command::Tab => self.new_tab(),
+                lua::Command::Close => self.close_tab(self.active, event_loop),
+                lua::Command::Split(vertical) => self.split_focused(!vertical),
+                lua::Command::Type(text) => self.input(text.as_bytes()),
+                lua::Command::Find(query) => {
+                    self.mode = Some(TopMode::Search {
+                        query,
+                        matches: vec![],
+                        current: 0,
+                    });
+                    self.resize_tab_panes(self.active);
+                    self.recompute_search();
+                    self.refresh();
+                }
+                lua::Command::Goto(back) => {
+                    let pane = self.tabs[self.active].focused_pane_mut();
+                    let history = pane.engine.history_size();
+                    let anchor = if pane.scroll_offset == 0 {
+                        pane.engine.caret_offset() as usize
+                    } else {
+                        pane.engine
+                            .char_offset(history.saturating_sub(pane.scroll_offset), 0)
+                    };
+                    let target = if back {
+                        pane.blocks.prev_prompt_before(anchor)
+                    } else {
+                        pane.blocks.next_prompt_after(anchor)
+                    };
+                    if let Some(offset) = target {
+                        pane.scroll_offset =
+                            history.saturating_sub(pane.engine.position_of_offset(offset).0);
+                        self.refresh();
+                    }
+                }
+            }
         }
     }
 
@@ -1524,14 +1752,14 @@ impl App<'_> {
                 }
                 Key::Named(NamedKey::ArrowDown) => {
                     if let Some(TopMode::Palette { selected }) = &mut self.mode {
-                        *selected = (*selected + 1) % PALETTE_ITEMS.len();
+                        *selected = (*selected + 1) % self.palette.len();
                     }
                     self.refresh();
                 }
                 Key::Named(NamedKey::ArrowUp) => {
                     if let Some(TopMode::Palette { selected }) = &mut self.mode {
                         *selected = if *selected == 0 {
-                            PALETTE_ITEMS.len() - 1
+                            self.palette.len() - 1
                         } else {
                             *selected - 1
                         };
@@ -1541,7 +1769,8 @@ impl App<'_> {
                 Key::Character(s) if !self.modifiers.control_key() && !self.modifiers.alt_key() => {
                     if let Some(first) = s.chars().next() {
                         let lower = first.to_ascii_lowercase();
-                        if let Some(pos) = PALETTE_ITEMS
+                        if let Some(pos) = self
+                            .palette
                             .iter()
                             .position(|item| item.to_ascii_lowercase().starts_with(lower))
                         {
@@ -1576,6 +1805,9 @@ impl App<'_> {
         if position.x >= pad && position.y >= pad {
             let column = ((position.x - pad) / f64::from(w)).floor() as usize;
             let tabs = self.visible_tabs();
+            let Some(column) = column.checked_sub(BRAND_CELLS) else {
+                return true;
+            };
             let slot = column / TAB_CELLS;
             if slot < tabs.len() {
                 self.select_tab(tabs.start + slot);
@@ -1636,13 +1868,16 @@ impl App<'_> {
                 node.set_selected(index == self.active);
                 node.add_action(Action::Click);
                 if visible.contains(&index) {
-                    node.set_bounds(tab_bounds((index - visible.start) * TAB_CELLS, TAB_CELLS));
+                    node.set_bounds(tab_bounds(
+                        BRAND_CELLS + (index - visible.start) * TAB_CELLS,
+                        TAB_CELLS,
+                    ));
                 }
                 tab_children.push(tab.node_id());
                 nodes.push((tab.node_id(), node));
             }
             let cols = cols_grid;
-            let mut btn_start = visible.len() * TAB_CELLS;
+            let mut btn_start = BRAND_CELLS + visible.len() * TAB_CELLS;
             for &(btn, _label, width) in &bar_buttons {
                 if btn_start >= cols {
                     break;
@@ -1704,13 +1939,13 @@ impl App<'_> {
                         pad.into(),
                         (pad + cell_h).into(),
                         (pad + cols as f32 * cell_w).into(),
-                        (pad + cell_h * (1.0 + PALETTE_ITEMS.len() as f32)).into(),
+                        (pad + cell_h * (1.0 + self.palette.len() as f32)).into(),
                     ));
                     let mut opts = Vec::new();
-                    for (i, item) in PALETTE_ITEMS.iter().enumerate() {
+                    for (i, item) in self.palette.iter().enumerate() {
                         let id = NodeId(PALETTE_BASE + i as u64);
                         let mut opt = Node::new(Role::ListItem);
-                        opt.set_label(*item);
+                        opt.set_label(item.as_str());
                         opt.set_selected(i == *selected);
                         opt.add_action(Action::Click);
                         opt.set_bounds(Rect::new(
@@ -1861,6 +2096,25 @@ impl App<'_> {
                     focus_node = Some(terminal_id);
                 }
             }
+            let mut status = Node::new(Role::Label);
+            status.set_live(accesskit::Live::Polite);
+            status.set_live_atomic();
+            let tab = &self.tabs[self.active];
+            let number = tab
+                .leaves()
+                .iter()
+                .position(|&i| i == tab.focused)
+                .unwrap_or(0)
+                + 1;
+            status.set_label(format!(
+                "Pane {number} of {}, tab {} of {}",
+                tab.panes.len(),
+                self.active + 1,
+                self.tabs.len()
+            ));
+            let status_id = NodeId(99_999);
+            nodes.push((status_id, status));
+            root_children.push(status_id);
             root.set_children(root_children);
             nodes.push((ROOT, root));
             TreeUpdate {
@@ -2034,6 +2288,11 @@ impl App<'_> {
         pane.selection = None;
         for event in pane.engine.feed(bytes) {
             match event {
+                EngineEvent::SemanticMarker {
+                    kind,
+                    exit_code,
+                    offset,
+                } => pane.blocks.on_marker(kind, exit_code, offset),
                 EngineEvent::PtyWrite(bytes) => {
                     pane.session.write(&bytes);
                 }
@@ -2088,6 +2347,8 @@ impl ApplicationHandler<Event> for App<'_> {
             if let Err(error) = self.start(event_loop) {
                 self.error = Some(error);
                 event_loop.exit();
+            } else {
+                self.apply_lua(event_loop);
             }
         }
     }
@@ -2173,7 +2434,7 @@ impl ApplicationHandler<Event> for App<'_> {
                 if let Some(button) = button {
                     self.activate_bar_button(button);
                 } else if request.target_node.0 >= PALETTE_BASE
-                    && request.target_node.0 < PALETTE_BASE + PALETTE_ITEMS.len() as u64
+                    && request.target_node.0 < PALETTE_BASE + self.palette.len() as u64
                 {
                     let idx = (request.target_node.0 - PALETTE_BASE) as usize;
                     self.activate_palette_item(idx, event_loop);
@@ -2214,13 +2475,17 @@ impl ApplicationHandler<Event> for App<'_> {
                 self.ime_composing = false;
                 self.input(text.as_bytes());
             }
-            WindowEvent::Focused(focused)
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.divider_drag = None;
+                }
                 if self.tabs[self.active]
                     .focused_pane()
                     .engine
-                    .focus_reporting() =>
-            {
-                self.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
+                    .focus_reporting()
+                {
+                    self.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
+                }
             }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state.is_pressed() && !self.ime_composing =>
@@ -2412,6 +2677,29 @@ impl ApplicationHandler<Event> for App<'_> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
+                if let Some((d, offset)) = &self.divider_drag {
+                    let ratio =
+                        ((d.coordinate(position) - offset - d.origin) / d.span).clamp(0.15, 0.85);
+                    let mut node = &mut self.tabs[self.active].tree;
+                    for &right in &d.path {
+                        let PaneTree::Split { first, second, .. } = node else {
+                            return;
+                        };
+                        node = if right { second } else { first };
+                    }
+                    if let PaneTree::Split { ratio: current, .. } = node {
+                        *current = ratio;
+                        self.resize_tab_panes(self.active);
+                        self.refresh();
+                    }
+                    return;
+                }
+                let cursor = match self.divider_at(position) {
+                    Some(d) if d.horizontal => winit::window::CursorIcon::EwResize,
+                    Some(_) => winit::window::CursorIcon::NsResize,
+                    None => winit::window::CursorIcon::Default,
+                };
+                self.renderer.as_ref().unwrap().window.set_cursor(cursor);
                 if self.dragging {
                     if let (Some((start, _)), Some(end)) = (
                         self.tabs[self.active].focused_pane().selection,
@@ -2435,6 +2723,14 @@ impl ApplicationHandler<Event> for App<'_> {
                 button: MouseButton::Left,
                 ..
             } => {
+                if let Some((pos, d)) = self
+                    .pointer
+                    .and_then(|pos| self.divider_at(pos).map(|d| (pos, d)))
+                {
+                    let offset = d.coordinate(pos) - if d.horizontal { d.rect.0 } else { d.rect.1 };
+                    self.divider_drag = Some((d, offset));
+                    return;
+                }
                 if !self.click_tab_bar() {
                     if let Some(pos) = self.pointer {
                         if let Some(hit) = self.pane_at(pos.x, pos.y) {
@@ -2460,6 +2756,11 @@ impl ApplicationHandler<Event> for App<'_> {
                     }
                 }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } if self.divider_drag.take().is_some() => {}
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
@@ -2560,7 +2861,7 @@ impl ApplicationHandler<Event> for App<'_> {
                             draws.push((row, pad, pad + cell_h, false));
                         }
                         Some(TopMode::Palette { selected }) => {
-                            for (i, item) in PALETTE_ITEMS.iter().enumerate() {
+                            for (i, item) in self.palette.iter().enumerate() {
                                 let bg = if i == *selected {
                                     Rgb(56, 77, 94)
                                 } else {
@@ -2577,9 +2878,20 @@ impl ApplicationHandler<Event> for App<'_> {
                         }
                         None => {}
                     }
-                    for (idx, x, y, _, _) in &rects {
+                    for (order, (idx, x, y, w, _)) in rects.iter().enumerate() {
+                        let (cell_w, cell_h) = renderer::cell_size(&self.font, scale);
+                        let label = self.text_row_snapshot(
+                            &format!("Pane {}", order + 1),
+                            Rgb(35, 40, 54),
+                            (*w / cell_w).floor().max(1.0) as usize,
+                            None,
+                        );
+                        draws.push((label, *x, *y - cell_h, false));
                         let pane = &self.tabs[self.active].panes[*idx];
                         let mut snap = pane.engine.snapshot(pane.scroll_offset);
+                        if *idx != self.tabs[self.active].focused {
+                            snap.cursor = None;
+                        }
                         if let Some((a, b)) = pane.selection {
                             for cell in snap.lines.iter_mut().flatten() {
                                 if (a.min(b)..a.max(b)).contains(&cell.offset) {
@@ -2621,6 +2933,7 @@ impl ApplicationHandler<Event> for App<'_> {
                 };
                 let _ = scale;
                 let renderer = self.renderer.as_mut().expect("window initialized");
+                let dividers: Vec<_> = dividers.iter().map(|d| d.rect).collect();
                 match renderer.draw(&self.font, &self.face, &panes_draw, &dividers, self.dirty) {
                     Ok(true) => {
                         self.dirty = false;

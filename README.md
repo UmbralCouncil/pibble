@@ -1,6 +1,6 @@
 # Pibble
 
-An accessibility-first terminal emulator for Linux. Rust + GTK 4 with a
+An accessibility-first terminal emulator for Linux. The default frontend uses winit, AccessKit, and wgpu with Vulkan preferred and OpenGL fallback. The frontend uses
 **Pibble-owned terminal engine** (`src/terminal/pibble_engine.rs` — grid,
 scrollback, modes, reflow and response generation; the `vte` crate is
 used only as the byte-stream parser behind a replaceable interface).
@@ -43,13 +43,13 @@ With Nix (recommended):
 ```sh
 nix build .#default && ./result/bin/pibble
 nix run .#default          # or just run the built binary
-nix develop                # dev shell: GTK, Orca, Xvfb, xdotool, …
+nix develop                # dev shell: Vulkan, Orca, Xvfb, xdotool, …
 cargo test                 # unit, PTY integration, differential/golden tests
 ```
 
-Without Nix you need a Rust toolchain (≥ 1.85), GTK ≥ 4.16 development
-libraries (`gtk4`, `pango`, … — the `v4_16` gtk4-rs feature is used for
-accessible text extents), and `pkg-config`:
+For a native build, install Rust and a C toolchain. The default frontend uses
+Fontconfig for font discovery and needs a working Vulkan or OpenGL driver.
+A working Vulkan or OpenGL driver is required.
 
 ```sh
 make install PREFIX=/usr   # builds release binary + installs desktop/icon/docs
@@ -84,15 +84,8 @@ This creates or reattaches the named tmux session. Use tmux's `Ctrl+B`, then
 when running an unpackaged development binary. Pibble's Nix and distro
 packages include it.
 
-Pibble paints text and backgrounds as GTK/GSK render nodes. GTK selects its
-available GPU renderer (OpenGL or Vulkan) and falls back when needed;
-`GSK_RENDERER` can override that selection for diagnostics.
-
-For a deterministic software-rendering run, set `PIBBLE_RENDERER=software`.
-This disables Pibble's optional shader path and selects GSK's Cairo renderer
-(unless `GSK_RENDERER` was explicitly set). The terminal model and snapshot
-construction are unchanged, so this mode is useful for fallback testing and
-systems without working GPU acceleration.
+Pibble paints text and backgrounds as wgpu render quads. Vulkan is preferred
+and OpenGL is available as a fallback backend.
 
 Pibble is single-instance by default. Use `pibble --new-window` to launch an
 independent process and window when separate workspaces are required.
@@ -108,15 +101,15 @@ independent process and window when separate workspaces are required.
 - Close the window (or Alt+F4) to terminate all shells cleanly —
   no orphaned processes.
 
-### Vulkan preview
+### Default frontend
 
-Run the experimental Vulkan terminal from the source tree:
+Run the native terminal from the source tree:
 
 ```sh
-nix develop .#vulkan -c cargo run --no-default-features --features vulkan-preview --example vulkan-preview
+nix develop .#vulkan -c cargo run --bin pibble
 ```
 
-The preview opens a live terminal. Append `-- COMMAND [ARGS...]` to launch
+The default frontend opens a live terminal. Append `-- COMMAND [ARGS...]` to launch
 a program or `-- --session NAME` to attach to a persistent tmux session.
 Set `PIBBLE_PREVIEW_FONT` to use a specific font file. Pass `-- --smoke-test`
 to exit after drawing output from a PTY input and output round trip.
@@ -125,8 +118,8 @@ Click `+` or press Ctrl+Shift+T to open a tab. Use Ctrl+Tab and
 Ctrl+Shift+Tab to switch tabs, and Ctrl+Shift+W to close the focused tab.
 Each tab has its own shell and scrollback.
 
-Splits, workspace restoration, and search are available in the GTK frontend.
-The Vulkan preview exposes its tabs and visible terminal text through AccessKit.
+Splits, workspace restoration, and search are available in the native frontend.
+The default frontend exposes its tabs and visible terminal text through AccessKit.
 
 ### Shortcuts
 
@@ -156,9 +149,9 @@ Set `PIBBLE_DEBUG=1` for key/input diagnostics on stderr.
 | `src/terminal/pibble_engine.rs` | **Pibble-owned terminal engine** (grid, scrollback, modes, reflow, replies) |
 | `src/terminal/` | `TerminalEngine` trait, snapshots, text projections, events |
 | `src/pty/` | PTY spawn, threaded reader/writer/waiter, bounded queues, process-tree lifecycle |
-| `src/render/` | Cell-run grouping + GTK snapshot painter (GSK/Pango) |
+| `src/frontend/` | winit/wgpu renderer, tabs, panes, and AccessKit |
 | `src/accessibility/` | Pure text/offset helpers for `GtkAccessibleText` |
-| `src/app/` | GTK application, workspace (tabs/panes), widget, Lua actions, keys |
+| `src/terminal/` | Pibble-owned terminal engine and snapshots |
 | `src/config/` | Minimal config + workspace persistence |
 | `examples/bench.rs` | CPU + frame-throughput benchmarks (`bench cpu` / `bench frames`) |
 | `packaging/` | Makefile-driven distro recipes (PKGBUILD, Debian, RPM spec) |

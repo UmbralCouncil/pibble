@@ -7,6 +7,8 @@ struct VertexOut {
 @group(0) @binding(0) var atlas: texture_2d<f32>;
 @group(0) @binding(1) var atlas_sampler: sampler;
 
+@group(0) @binding(2) var logo: texture_2d<f32>;
+
 @vertex
 fn vertex(
     @builtin(vertex_index) index: u32,
@@ -28,5 +30,8 @@ fn vertex(
 
 @fragment
 fn fragment(input: VertexOut) -> @location(0) vec4<f32> {
-    return vec4(input.color, textureSample(atlas, atlas_sampler, input.uv).r);
+    if input.uv.x < 0.0 {
+        return textureSampleLevel(logo, atlas_sampler, input.uv + vec2(2.0, 0.0), 0.0);
+    }
+    return vec4(input.color, textureSampleLevel(atlas, atlas_sampler, input.uv, 0.0).r);
 }
