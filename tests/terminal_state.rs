@@ -93,8 +93,7 @@ fn secondary_da_reply_is_emitted() {
     assert!(reply.starts_with(b"\x1b[>"), "DA2 reply: {reply:?}");
     assert!(reply.ends_with(b"c"), "DA2 reply: {reply:?}");
     // NOTE: DA2 currently carries the upstream engine identity/version.
-    // Identifying as Pibble is part of the engine-replacement work
-    // (docs/engine-replacement-assessment.md §5).
+    // Identifying as Pibble is part of the engine-replacement work.
 }
 
 #[test]
@@ -306,3 +305,16 @@ fn caret_unaffected_by_viewport_scroll() {
     assert_eq!(t.caret_offset(), before);
     assert!(t.snapshot(3).scroll_offset == 3.min(t.history_size()));
 }
+#[test]
+fn bold_and_italic_remain_distinct_in_snapshots() {
+    let mut engine = pibble::terminal::new_engine(10, 2, 0);
+    engine.feed(b"\x1b[1mB\x1b[0;3mI\x1b[0mN");
+    let snapshot = engine.snapshot(0);
+    assert!(snapshot.lines[0][0].bold);
+    assert!(!snapshot.lines[0][0].italic);
+    assert!(!snapshot.lines[0][1].bold);
+    assert!(snapshot.lines[0][1].italic);
+    assert!(!snapshot.lines[0][2].bold);
+    assert!(!snapshot.lines[0][2].italic);
+}
+

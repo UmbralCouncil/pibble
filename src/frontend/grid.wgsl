@@ -33,5 +33,8 @@ fn fragment(input: VertexOut) -> @location(0) vec4<f32> {
     if input.uv.x < 0.0 {
         return textureSampleLevel(logo, atlas_sampler, input.uv + vec2(2.0, 0.0), 0.0);
     }
-    return vec4(input.color, textureSampleLevel(atlas, atlas_sampler, input.uv, 0.0).r);
+    if input.uv.x > 1.0 {
+        return textureSampleLevel(atlas, atlas_sampler, input.uv - vec2(2.0, 0.0), 0.0);
+    }
+    return vec4(input.color, textureSampleLevel(atlas, atlas_sampler, input.uv, 0.0).a);
 }

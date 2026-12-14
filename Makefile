@@ -18,7 +18,6 @@ install: build
 	install -Dm644 LICENSE-MIT "$(DESTDIR)$(PREFIX)/share/doc/pibble/LICENSE-MIT"
 	install -Dm644 LICENSE-APACHE "$(DESTDIR)$(PREFIX)/share/doc/pibble/LICENSE-APACHE"
 	install -Dm644 NOTICE "$(DESTDIR)$(PREFIX)/share/doc/pibble/NOTICE"
-	install -Dm644 README.md "$(DESTDIR)$(PREFIX)/share/doc/pibble/README.md"
 
 uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/pibble"

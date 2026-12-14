@@ -1,6 +1,6 @@
 //! Pibble Phase 1 library.
 //!
-//! Module boundaries (see `docs/phase-1.md`):
+//! Module boundaries:
 //! - [`terminal`] — logical terminal state + text projections. No GTK, no PTY.
 //! - [`pty`] — PTY process lifecycle and threaded I/O. No GTK, no parsing.
 //! - [`frontend`] — the winit/wgpu window, input, and AccessKit frontend.

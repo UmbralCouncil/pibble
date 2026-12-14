@@ -1,6 +1,6 @@
 [package]
 name = "pibble"
-version = "0.1.4"
+version = "0.1.5"
 default-run = "pibble"
 autoexamples = false
 edition = "2021"
@@ -21,6 +21,7 @@ default = ["native-ui"]
 native-ui = ["dep:tempfile", "dep:accesskit", "dep:accesskit_winit", "dep:arboard", "dep:bytemuck", "dep:fontdue", "dep:pollster", "dep:rustybuzz", "dep:wgpu", "dep:winit"]
 
 [dependencies]
+png = "0.18"
 mlua = { version = "0.10", features = ["lua54", "vendored"] }
 tempfile = { version = "3", optional = true }
 portable-pty = "0.9"

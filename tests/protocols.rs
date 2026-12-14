@@ -201,3 +201,12 @@ fn projection_oob_guards() {
     assert_eq!(e.line_char_len(9999), 0);
     assert_eq!(e.line_text(9999), "");
 }
+#[test]
+fn modify_other_keys_negotiation_and_reset() {
+    let mut engine = pibble::terminal::new_engine(80, 24, 0);
+    engine.feed(b"\x1b[>4;2m");
+    assert_eq!(engine.modify_other_keys(), 2);
+    engine.feed(b"\x1b[>4m");
+    assert_eq!(engine.modify_other_keys(), 0);
+}
+

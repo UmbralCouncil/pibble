@@ -21,6 +21,7 @@ fn dialog(title: &str, args: &[&str]) -> io::Result<Option<String>> {
     let out = Command::new("dialog")
         .env_remove("DIALOGOPTS")
         .args([
+            "--clear",
             "--stdout",
             "--no-shadow",
             "--backtitle",
@@ -365,6 +366,7 @@ fn config_path() -> io::Result<std::path::PathBuf> {
 }
 
 pub fn edit() -> io::Result<()> {
+    let _screen = ScreenCleanup;
     let path = config_path()?;
     let items = [
         (
@@ -395,5 +397,105 @@ pub fn edit() -> io::Result<()> {
 }
 
 pub fn connect() -> io::Result<()> {
+    let _screen = ScreenCleanup;
     profiles(&config_path()?, true)
+}
+
+pub fn sessions() -> io::Result<()> {
+    let _screen = ScreenCleanup;
+    loop {
+        let output = Command::new("tmux")
+            .args([
+                "list-sessions",
+                "-F",
+                "#{session_id}\t#{session_name}\t#{session_windows}\t#{session_attached}",
+            ])
+            .output()?;
+        if !output.status.success() {
+            return message("Tmux sessions", &String::from_utf8_lossy(&output.stderr));
+        }
+        let text = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+        let rows: Vec<_> = text
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split('\t').collect();
+                (fields.len() == 4).then_some(fields)
+            })
+            .collect();
+        let items: Vec<_> = rows
+            .iter()
+            .map(|f| {
+                (
+                    f[0].to_string(),
+                    format!("{} — {} windows, {} clients", f[1], f[2], f[3]),
+                )
+            })
+            .collect();
+        if items.is_empty() {
+            return message("Tmux sessions", "No active sessions.");
+        }
+        let Some(id) = menu(
+            "Tmux sessions",
+            "Select a session to attach or kill.",
+            &items,
+            "",
+        )?
+        else {
+            return Ok(());
+        };
+        let Some(row) = rows.iter().find(|row| row[0] == id) else {
+            continue;
+        };
+        let actions = [
+            ("Attach".into(), "Open this session".into()),
+            (
+                "Kill".into(),
+                "Terminate this session and its programs".into(),
+            ),
+        ];
+        match menu(row[1], "Choose an action.", &actions, "Attach")?.as_deref() {
+            Some("Attach") => {
+                let mut screen = io::stderr();
+                screen.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
+                screen.flush()?;
+                return Err(Command::new("tmux")
+                    .args(["-T", "extkeys", "attach-session", "-t", &id])
+                    .exec());
+            }
+            Some("Kill") => {
+                if dialog(
+                    "Kill session",
+                    &[
+                        "--defaultno",
+                        "--yesno",
+                        &format!("Kill {} and terminate all its programs?", row[1]),
+                        "0",
+                        "0",
+                    ],
+                )?
+                .is_some()
+                {
+                    let result = Command::new("tmux")
+                        .args(["kill-session", "-t", &id])
+                        .output()?;
+                    if !result.status.success() {
+                        message("Tmux error", &String::from_utf8_lossy(&result.stderr))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ScreenCleanup;
+
+impl Drop for ScreenCleanup {
+    fn drop(&mut self) {
+        let mut screen = io::stderr();
+        if screen.is_terminal() {
+            let _ = screen.write_all(b"\x1b[0m\x1b[2J\x1b[H");
+            let _ = screen.flush();
+        }
+    }
 }

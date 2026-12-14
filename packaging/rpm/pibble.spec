@@ -1,7 +1,7 @@
-%global cargo_version 0.1.4
+%global cargo_version 0.1.5
 
 Name:           pibble
-Version:        0.1.4
+Version:        0.1.5
 Release:        1%{?dist}
 Summary:        Accessibility-first terminal emulator
 
@@ -40,7 +40,6 @@ rm -f %{buildroot}%{_docdir}/%{name}/LICENSE-MIT %{buildroot}%{_docdir}/%{name}/
 
 %files
 %license LICENSE-MIT LICENSE-APACHE NOTICE
-%doc README.md
 %{_bindir}/%{name}
 %{_datadir}/applications/org.pibble.Pibble.desktop
 %{_datadir}/icons/hicolor/512x512/apps/org.pibble.Pibble.png

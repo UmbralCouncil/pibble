@@ -1,3 +1,4 @@
+mod latency;
 mod lua;
 mod renderer;
 mod settings;
@@ -45,6 +46,7 @@ const BTN_SPLIT: NodeId = NodeId(91_001);
 const BTN_SEARCH: NodeId = NodeId(91_002);
 const BTN_COMMANDS: NodeId = NodeId(91_003);
 const BTN_SSH: NodeId = NodeId(91_004);
+const BTN_SESSIONS: NodeId = NodeId(91_005);
 const MODE_BOX: NodeId = NodeId(92_001);
 const PALETTE_LIST: NodeId = NodeId(92_002);
 const PALETTE_BASE: u64 = 92_100;
@@ -56,6 +58,7 @@ enum BarButton {
     Search,
     Commands,
     Ssh,
+    Sessions,
 }
 
 #[derive(Clone)]
@@ -100,6 +103,13 @@ const SMOKE_MARKER: &str = "Pibble Vulkan PTY round trip";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut command: Vec<_> = std::env::args().skip(1).collect();
+    if command.as_slice() == ["--latency-echo"] {
+        return Ok(latency::echo()?);
+    }
+    let bench_latency = command.as_slice() == ["--bench-latency"];
+    if bench_latency {
+        command.clear();
+    }
     if command.as_slice() == ["config"] {
         use std::io::IsTerminal;
         if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
@@ -117,6 +127,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if command.as_slice() == ["--ssh-picker"] {
         return Ok(settings::connect()?);
+    }
+    if command.as_slice() == ["--sessions"] {
+        return Ok(settings::sessions()?);
     }
     let smoke_test = command.as_slice() == ["--smoke-test"];
     if smoke_test || command.first().is_some_and(|arg| arg == "--") {
@@ -154,6 +167,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let lua = config
         .lua_actions
         .as_deref()
+        .filter(|_| !bench_latency)
         .and_then(|path| match lua::Actions::load(path) {
             Ok(actions) => Some(actions),
             Err(e) => {
@@ -182,6 +196,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         renderer: None,
         error: None,
         smoke_test,
+        latency: bench_latency.then(latency::Benchmark::new),
         smoke_deadline: Instant::now() + Duration::from_secs(10),
         dirty: true,
         modifiers: ModifiersState::empty(),
@@ -231,6 +246,7 @@ struct App<'font> {
     renderer: Option<Renderer>,
     error: Option<Box<dyn Error>>,
     smoke_test: bool,
+    latency: Option<latency::Benchmark>,
     smoke_deadline: Instant,
     dirty: bool,
     modifiers: ModifiersState,
@@ -471,13 +487,20 @@ impl App<'_> {
         window.set_visible(true);
         self.renderer = Some(pollster::block_on(Renderer::new(window))?);
         let size = self.grid_size();
-        if !self.smoke_test && self.command.is_empty() {
+        if !self.smoke_test && self.latency.is_none() && self.command.is_empty() {
             self.load_saved_workspace(None, size);
             if !self.tabs.is_empty() {
                 return Ok(());
             }
         }
-        let session = if self.smoke_test {
+        let session = if self.latency.is_some() {
+            Session::spawn_with(
+                &std::env::current_exe()?,
+                &["--latency-echo"],
+                size.cols,
+                size.rows,
+            )?
+        } else if self.smoke_test {
             Session::spawn_with(
                 Path::new("sh"),
                 &["-c", "IFS= read -r line && printf '%s\\n' \"$line\""],
@@ -490,7 +513,9 @@ impl App<'_> {
         } else {
             self.spawn_shell(size)?
         };
-        if self.smoke_test {
+        if self.latency.is_some() {
+            self.push_tab(session, size);
+        } else if self.smoke_test {
             session.write(format!("{SMOKE_MARKER}\r").as_bytes());
             self.push_tab(session, size);
         } else {
@@ -540,12 +565,33 @@ impl App<'_> {
         });
         // tmux accepts separate command arguments without shell interpolation.
         let mut owned = vec![
+            "-T".into(),
+            "extkeys".into(),
+            "start-server".into(),
+            ";".into(),
+            "set-option".into(),
+            "-s".into(),
+            "extended-keys".into(),
+            "on".into(),
+            ";".into(),
             "new-session".to_string(),
             "-A".into(),
             "-s".into(),
             name.clone(),
-            program.to_string_lossy().into_owned(),
         ];
+        // A long-lived tmux server may have been started in another environment.
+        // Explicitly set or unset these values for each newly created session.
+        owned.push("env".into());
+        let keys = ["IN_NIX_SHELL", "XDG_CONFIG_HOME", "PIBBLE_SHELL"];
+        for key in keys {
+            owned.extend(["-u".into(), key.into()]);
+        }
+        for key in keys {
+            if let Ok(value) = std::env::var(key) {
+                owned.push(format!("{key}={value}"));
+            }
+        }
+        owned.push(program.to_string_lossy().into_owned());
         owned.extend(args.iter().map(|s| s.to_string()));
         let refs: Vec<_> = owned.iter().map(String::as_str).collect();
         let mut session = Session::spawn_with(Path::new("tmux"), &refs, size.cols, size.rows)?;
@@ -1118,7 +1164,7 @@ impl App<'_> {
     }
 
     fn save_workspace(&self) {
-        if self.smoke_test || self.restoring {
+        if self.smoke_test || self.latency.is_some() || self.restoring {
             return;
         }
         let Some(path) = self.workspace_file() else {
@@ -1358,6 +1404,7 @@ impl App<'_> {
             (BarButton::Search, " Search ", 8),
             (BarButton::Commands, " Cmds ", 6),
             (BarButton::Ssh, " SSH ", 5),
+            (BarButton::Sessions, " Sessions ", 10),
         ]
     }
 
@@ -1465,6 +1512,15 @@ impl App<'_> {
                 self.refresh();
             }
             BarButton::Ssh => self.ssh_button(),
+            BarButton::Sessions => {
+                let size = self.grid_size();
+                match std::env::current_exe().and_then(|exe| {
+                    Session::spawn_with(&exe, &["--sessions"], size.cols, size.rows)
+                }) {
+                    Ok(session) => self.push_tab(session, size),
+                    Err(error) => eprintln!("pibble: session manager: {error}"),
+                }
+            }
         }
     }
 
@@ -1617,7 +1673,10 @@ impl App<'_> {
                             name,
                             self.active,
                             self.tabs.len(),
-                            tab.leaves().iter().position(|&i| i == tab.focused).unwrap_or(0),
+                            tab.leaves()
+                                .iter()
+                                .position(|&i| i == tab.focused)
+                                .unwrap_or(0),
                             tab.panes.len(),
                             &tab.title,
                         ) {
@@ -1888,6 +1947,7 @@ impl App<'_> {
                     BarButton::Search => (BTN_SEARCH, "Search"),
                     BarButton::Commands => (BTN_COMMANDS, "Command list"),
                     BarButton::Ssh => (BTN_SSH, "SSH"),
+                    BarButton::Sessions => (BTN_SESSIONS, "Tmux sessions"),
                 };
                 let mut node = Node::new(Role::Button);
                 node.set_label(a11y_label);
@@ -2337,6 +2397,9 @@ impl App<'_> {
                 .saturating_add(pane.engine.history_size().saturating_sub(history_before))
                 .min(pane.engine.history_size());
         }
+        if let Some(benchmark) = &mut self.latency {
+            benchmark.observe(&pane.engine.all_text());
+        }
         title_changed
     }
 }
@@ -2354,6 +2417,16 @@ impl ApplicationHandler<Event> for App<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .latency
+            .as_ref()
+            .is_some_and(latency::Benchmark::timed_out)
+        {
+            self.error =
+                Some("latency benchmark timed out waiting for PTY output or presentation".into());
+            event_loop.exit();
+            return;
+        }
         if self.smoke_test && Instant::now() >= self.smoke_deadline {
             self.error = Some("smoke test timed out before presenting PTY output".into());
             event_loop.exit();
@@ -2380,6 +2453,14 @@ impl ApplicationHandler<Event> for App<'_> {
                             title_changed |= tab_idx == self.active && is_focused && title;
                         }
                         Ok(SessionEvent::Exited(_)) if !self.smoke_test => {
+                            if self.latency.is_some() {
+                                self.error = Some(
+                                    "latency echo process exited before completing the benchmark"
+                                        .into(),
+                                );
+                                event_loop.exit();
+                                return;
+                            }
                             pane_exited = true;
                             break;
                         }
@@ -2429,6 +2510,7 @@ impl ApplicationHandler<Event> for App<'_> {
                     BTN_SEARCH => Some(BarButton::Search),
                     BTN_COMMANDS => Some(BarButton::Commands),
                     BTN_SSH => Some(BarButton::Ssh),
+                    BTN_SESSIONS => Some(BarButton::Sessions),
                     _ => None,
                 };
                 if let Some(button) = button {
@@ -2457,11 +2539,31 @@ impl ApplicationHandler<Event> for App<'_> {
         if self.tabs.is_empty() || id != renderer.window.id() {
             return;
         }
+        if self.latency.is_some()
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Ime(_)
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+            )
+        {
+            return;
+        }
         if let Some(adapter) = self.access.as_mut() {
             adapter.process_event(&renderer.window, &event);
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if self
+                    .latency
+                    .as_ref()
+                    .is_some_and(|benchmark| !benchmark.finished())
+                {
+                    self.error = Some("latency benchmark cancelled before completion".into());
+                }
+                event_loop.exit();
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 for tab_idx in 0..self.tabs.len() {
                     self.resize_tab_panes(tab_idx);
@@ -2671,6 +2773,14 @@ impl ApplicationHandler<Event> for App<'_> {
                         .focused_pane()
                         .engine
                         .application_cursor_keys(),
+                    self.tabs[self.active]
+                        .focused_pane()
+                        .engine
+                        .keyboard_modes(),
+                    self.tabs[self.active]
+                        .focused_pane()
+                        .engine
+                        .modify_other_keys(),
                 ) {
                     self.input(&bytes);
                 }
@@ -2937,6 +3047,15 @@ impl ApplicationHandler<Event> for App<'_> {
                 match renderer.draw(&self.font, &self.face, &panes_draw, &dividers, self.dirty) {
                     Ok(true) => {
                         self.dirty = false;
+                        if let Some(benchmark) = &mut self.latency {
+                            let input = benchmark.after_present();
+                            if benchmark.finished() {
+                                benchmark.report();
+                                event_loop.exit();
+                            } else if let Some(input) = input {
+                                self.input(input.as_bytes());
+                            }
+                        }
                         if self.smoke_test
                             && self.tabs[self.active]
                                 .focused_pane()
@@ -2973,7 +3092,12 @@ fn input_bytes(
     event: &KeyEvent,
     mods: ModifiersState,
     application_cursor: bool,
+    keyboard_modes: u32,
+    modify_other_keys: u8,
 ) -> Option<Vec<u8>> {
+    if let Some(bytes) = extended_key(&event.logical_key, mods, keyboard_modes, modify_other_keys) {
+        return Some(bytes);
+    }
     let modifier = 1
         + u8::from(mods.shift_key())
         + 2 * u8::from(mods.alt_key())
@@ -3033,6 +3157,10 @@ fn input_bytes(
             }
             if mods.control_key() {
                 if let Key::Character(text) = &event.logical_key {
+                    if text.as_str() == " " {
+                        bytes.push(0);
+                        return Some(bytes);
+                    }
                     let ch = text.as_bytes().first()?.to_ascii_uppercase();
                     if text.len() == 1 && (b'@'..=b'_').contains(&ch) {
                         bytes.push(ch & 0x1f);
@@ -3052,4 +3180,69 @@ fn input_bytes(
         }
     };
     Some(bytes.into_bytes())
+}
+
+fn extended_key(key: &Key, mods: ModifiersState, kitty: u32, modify: u8) -> Option<Vec<u8>> {
+    let modifier = 1
+        + u8::from(mods.shift_key())
+        + 2 * u8::from(mods.alt_key())
+        + 4 * u8::from(mods.control_key())
+        + 8 * u8::from(mods.super_key());
+    let code = match key {
+        Key::Named(NamedKey::Enter) => 13,
+        Key::Named(NamedKey::Escape) => 27,
+        Key::Named(NamedKey::Backspace) => 127,
+        Key::Named(NamedKey::Tab) => 9,
+        Key::Character(text) if text.chars().count() == 1 => {
+            let ch = text.chars().next()?;
+            if mods.control_key() {
+                ch.to_ascii_lowercase() as u32
+            } else {
+                ch as u32
+            }
+        }
+        _ => return None,
+    };
+    let ambiguous = code == 27
+        || (modifier > 1 && matches!(code, 9 | 13 | 127))
+        || mods.control_key()
+        || mods.alt_key()
+        || mods.super_key();
+    if kitty & 8 != 0 || (kitty & 1 != 0 && ambiguous) {
+        return Some(format!("\x1b[{code};{modifier}u").into_bytes());
+    }
+    if modify > 0
+        && modifier > 1
+        && (matches!(code, 9 | 13 | 127) || (modify == 2 && (mods.control_key() || mods.alt_key())))
+    {
+        return Some(format!("\x1b[27;{modifier};{code}~").into_bytes());
+    }
+    None
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn modified_enter_follows_negotiated_protocol() {
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(
+            extended_key(&enter, ModifiersState::SHIFT, 1, 0),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            extended_key(&enter, ModifiersState::SHIFT, 0, 2),
+            Some(b"\x1b[27;2;13~".to_vec())
+        );
+        assert_eq!(extended_key(&enter, ModifiersState::empty(), 0, 0), None);
+        assert_eq!(
+            extended_key(&enter, ModifiersState::empty(), 8, 0),
+            Some(b"\x1b[13;1u".to_vec())
+        );
+        assert_eq!(
+            extended_key(&Key::Character("c".into()), ModifiersState::CONTROL, 1, 0),
+            Some(b"\x1b[99;5u".to_vec())
+        );
+    }
 }

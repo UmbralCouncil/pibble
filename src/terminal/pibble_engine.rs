@@ -2,7 +2,7 @@
 //! modes, reflow and response generation, driven by the `vte` parser
 //! through its semantic `Handler` interface. Parser replacement stays
 //! possible by swapping the `Processor` driver behind this same
-//! `Handler` surface (see `docs/engine-replacement-assessment.md` §6).
+//! `Handler` surface.
 //!
 //! This engine deliberately mirrors the *observable* semantics of the
 //! previous alacritty-backed engine (golden-tested in
@@ -201,6 +201,7 @@ pub struct PibbleEngine {
     private_modes: HashSet<u16>,
     public_modes: HashSet<u16>,
     keyboard_modes: u32,
+    modify_other_keys: u8,
     scroll_region: (usize, usize),
     tabs: Vec<bool>,
     charsets: [StandardCharset; 4],
@@ -242,6 +243,7 @@ impl PibbleEngine {
             private_modes: [7u16, 25, 1007, 1042].into_iter().collect(),
             public_modes: HashSet::new(),
             keyboard_modes: 0,
+            modify_other_keys: 0,
             scroll_region: (0, rows - 1),
             tabs: default_tabs(cols),
             charsets: [StandardCharset::Ascii; 4],
@@ -1714,6 +1716,14 @@ impl Handler for PibbleEngine {
         self.home_cursor();
     }
 
+    fn set_modify_other_keys(&mut self, mode: vte::ansi::ModifyOtherKeys) {
+        self.modify_other_keys = mode as u8;
+    }
+
+    fn report_modify_other_keys(&mut self) {
+        self.reply(format!("\x1b[>4;{}m", self.modify_other_keys).into_bytes());
+    }
+
     fn set_keyboard_mode(
         &mut self,
         mode: vte::ansi::KeyboardModes,
@@ -1863,11 +1873,8 @@ impl TerminalEngine for PibbleEngine {
                     text,
                     fg,
                     bg,
-                    // Parity with the previous engine's snapshot, whose
-                    // BOLD|BOLD_ITALIC / ITALIC|BOLD_ITALIC flag tests
-                    // overlap: either bit reports both bold and italic.
-                    bold: cell.bold || cell.italic,
-                    italic: cell.italic || cell.bold,
+                    bold: cell.bold,
+                    italic: cell.italic,
                     underline: cell.underline,
                     wide_spacer: cell.spacer,
                     hyperlink: cell.hyperlink.clone(),
@@ -1992,6 +1999,9 @@ impl TerminalEngine for PibbleEngine {
     }
     fn keyboard_modes(&self) -> u32 {
         self.keyboard_modes
+    }
+    fn modify_other_keys(&self) -> u8 {
+        self.modify_other_keys
     }
     fn application_cursor_keys(&self) -> bool {
         self.app_cursor

@@ -311,6 +311,9 @@ pub trait TerminalEngine {
     fn keyboard_modes(&self) -> u32 {
         0
     }
+    fn modify_other_keys(&self) -> u8 {
+        0
+    }
     /// Whether DEC application cursor key mode (DECCKM) is active.
     fn application_cursor_keys(&self) -> bool {
         false

@@ -16,7 +16,7 @@ pub struct Config {
     pub scrollback: usize,
     pub shell: Option<String>,
     /// Allow applications to read/write the clipboard via OSC 52.
-    /// Default false (deny); see docs/phase-3.md.
+    /// Default false (deny).
     pub clipboard_from_apps: bool,
     /// Optional SSH destination (`user@host`); when set, panes spawn
     /// `ssh <host>` in the PTY instead of a local shell.

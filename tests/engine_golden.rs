@@ -3,9 +3,8 @@
 //! formerly the differential oracle suite (alacritty vs Pibble engine).
 //! The oracle dependency has been removed entirely (Stage 5); these
 //! traces now assert the golden values captured from the oracle while
-//! parity held. Resize tests assert engine properties (the grow-resize
-//! cursor remap intentionally diverges from the oracle — see
-//! docs/phase-2.md).
+//! parity held. Resize tests assert engine properties; the grow-resize
+//! cursor remap intentionally diverges from the oracle.
 
 use pibble::terminal::{new_pibble_engine, EngineEvent};
 
