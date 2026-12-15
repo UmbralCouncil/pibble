@@ -502,7 +502,16 @@ struct Frame {
     bindings: wgpu::BindGroup,
     vertices: wgpu::Buffer,
     count: u32,
+    overlay_start: u32,
+    graphics: Vec<GraphicBatch>,
 }
+
+struct GraphicBatch {
+    bindings: wgpu::BindGroup,
+    vertices: wgpu::Buffer,
+}
+
+type GraphicDraw = (pibble::terminal::sixel::Graphic, f32, f32, f32, f32);
 
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self, Box<dyn Error>> {
@@ -640,6 +649,7 @@ impl Renderer {
         face: &rustybuzz::Face<'_>,
         panes: &[(Snapshot, f32, f32, bool, Option<(usize, usize)>)],
         dividers: &[(f32, f32, f32, f32)],
+        graphics: &[GraphicDraw],
         theme: &Theme,
         scale: f64,
         size: winit::dpi::PhysicalSize<u32>,
@@ -709,7 +719,15 @@ impl Renderer {
             ));
         }
         for &(dx, dy, dw, dh) in dividers {
-            quads.push(solid_quad(dx, dy, dw, dh, size.width, size.height, theme.divider));
+            quads.push(solid_quad(
+                dx,
+                dy,
+                dw,
+                dh,
+                size.width,
+                size.height,
+                theme.divider,
+            ));
         }
         let (cw, ch) = cell_size(font, scale);
         let slot = super::BRAND_CELLS as f32 * cw;
@@ -726,6 +744,50 @@ impl Renderer {
         // Negative U coordinates select the full-color logo in the shader.
         logo.uv = [-2.0, 0.0, -1.0, 1.0];
         quads.push(logo);
+        let overlay_start = quads.len() as u32;
+        if !graphics.is_empty() {
+            // Keep pane focus and scroll controls visible above image pixels.
+            for (snapshot, x, y, focused, scroll_info) in panes {
+                let w = snapshot.cols as f32 * cw;
+                let h = snapshot.rows as f32 * ch;
+                let mut rectangles = Vec::new();
+                if *focused {
+                    rectangles.extend([
+                        (*x, *y, w, 2.0, theme.cursor),
+                        (*x, *y + h - 2.0, w, 2.0, theme.cursor),
+                        (*x, *y, 2.0, h, theme.cursor),
+                        (*x + w - 2.0, *y, 2.0, h, theme.cursor),
+                    ]);
+                }
+                if let Some((history, scrolled)) = scroll_info.filter(|(history, _)| *history > 0) {
+                    let (track, thumb) = scrollbar_rects(
+                        *x,
+                        *y,
+                        snapshot.cols,
+                        snapshot.rows,
+                        history,
+                        scrolled,
+                        cw,
+                        ch,
+                    );
+                    rectangles.push((track.0, track.1, track.2, track.3, theme.palette_bg));
+                    rectangles.push((
+                        thumb.0,
+                        thumb.1,
+                        thumb.2,
+                        thumb.3,
+                        if *focused {
+                            theme.tab_active_bg
+                        } else {
+                            theme.divider
+                        },
+                    ));
+                }
+                for (x, y, w, h, color) in rectangles {
+                    quads.push(solid_quad(x, y, w, h, size.width, size.height, color));
+                }
+            }
+        }
         let vertices = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -733,12 +795,92 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&quads),
                 usage: wgpu::BufferUsages::VERTEX,
             });
+        let (cell_w, cell_h) = cell_size(font, scale);
+        let mut graphic_batches = Vec::new();
+        for (graphic, ox, oy, pane_w, pane_h) in graphics {
+            let image = &graphic.image;
+            let x = ox + graphic.col as f32 * cell_w;
+            let y = oy + graphic.row as f32 * cell_h;
+            let w = image.width as f32 * cell_w / f32::from(graphic.cell_width);
+            let h = image.height as f32 * cell_h / f32::from(graphic.cell_height);
+            let left = x.max(*ox);
+            let top = y.max(*oy);
+            let right = (x + w).min(ox + pane_w);
+            let bottom = (y + h).min(oy + pane_h);
+            if right <= left || bottom <= top {
+                continue;
+            }
+            let texture = self.device.create_texture_with_data(
+                &self.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("Sixel image"),
+                    size: wgpu::Extent3d {
+                        width: image.width,
+                        height: image.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::default(),
+                &image.pixels,
+            );
+            let view = texture.create_view(&Default::default());
+            let sampler = self.device.create_sampler(&Default::default());
+            let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Sixel bindings"),
+                layout: &self.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.logo),
+                    },
+                ],
+            });
+            let quad = Quad {
+                bounds: [
+                    left * 2.0 / size.width as f32 - 1.0,
+                    1.0 - top * 2.0 / size.height as f32,
+                    right * 2.0 / size.width as f32 - 1.0,
+                    1.0 - bottom * 2.0 / size.height as f32,
+                ],
+                uv: [
+                    2.0 + (left - x) / w,
+                    (top - y) / h,
+                    2.0 + (right - x) / w,
+                    (bottom - y) / h,
+                ],
+                color: [1.0; 3],
+            };
+            let vertices = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Sixel quad"),
+                    contents: bytemuck::bytes_of(&quad),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            graphic_batches.push(GraphicBatch { bindings, vertices });
+        }
         Ok(Frame {
             scale,
             size,
             bindings,
             vertices,
             count: quads.len() as u32,
+            overlay_start,
+            graphics: graphic_batches,
         })
     }
 
@@ -748,6 +890,7 @@ impl Renderer {
         face: &rustybuzz::Face<'_>,
         panes: &[(Snapshot, f32, f32, bool, Option<(usize, usize)>)],
         dividers: &[(f32, f32, f32, f32)],
+        graphics: &[GraphicDraw],
         theme: &Theme,
         dirty: bool,
     ) -> Result<bool, Box<dyn Error>> {
@@ -762,7 +905,8 @@ impl Renderer {
                 .as_ref()
                 .is_none_or(|frame| frame.scale != scale || frame.size != size)
         {
-            self.frame = Some(self.make_frame(font, face, panes, dividers, theme, scale, size)?);
+            self.frame =
+                Some(self.make_frame(font, face, panes, dividers, graphics, theme, scale, size)?);
         }
         if !self.configured || self.config.width != size.width || self.config.height != size.height
         {
@@ -808,7 +952,17 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &frame.bindings, &[]);
             pass.set_vertex_buffer(0, frame.vertices.slice(..));
-            pass.draw(0..6, 0..frame.count);
+            pass.draw(0..6, 0..frame.overlay_start);
+            for graphic in &frame.graphics {
+                pass.set_bind_group(0, &graphic.bindings, &[]);
+                pass.set_vertex_buffer(0, graphic.vertices.slice(..));
+                pass.draw(0..6, 0..1);
+            }
+            if frame.overlay_start < frame.count {
+                pass.set_bind_group(0, &frame.bindings, &[]);
+                pass.set_vertex_buffer(0, frame.vertices.slice(..));
+                pass.draw(0..6, frame.overlay_start..frame.count);
+            }
         }
         self.queue.submit([commands.finish()]);
         self.window.pre_present_notify();

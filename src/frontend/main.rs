@@ -147,7 +147,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("usage: pibble --session NAME (letters, digits, _ and - only)".into());
         }
         let name = command.remove(1);
-        command = ["tmux", "new-session", "-A", "-s"]
+        command = ["tmux", "-T", "extkeys,sixel", "new-session", "-A", "-s"]
             .into_iter()
             .map(String::from)
             .collect();
@@ -561,6 +561,9 @@ impl App<'_> {
         size: TextAreaSize,
         saved: Option<&str>,
     ) -> std::io::Result<Session> {
+        if !self.config.tmux {
+            return Session::spawn_with(program, args, size.cols, size.rows);
+        }
         let name = saved.map(str::to_owned).unwrap_or_else(|| {
             self.next_session += 1;
             format!(
@@ -576,7 +579,7 @@ impl App<'_> {
         // tmux accepts separate command arguments without shell interpolation.
         let mut owned = vec![
             "-T".into(),
-            "extkeys".into(),
+            "extkeys,sixel".into(),
             "start-server".into(),
             ";".into(),
             "set-option".into(),
@@ -604,13 +607,17 @@ impl App<'_> {
         owned.push(program.to_string_lossy().into_owned());
         owned.extend(args.iter().map(|s| s.to_string()));
         let refs: Vec<_> = owned.iter().map(String::as_str).collect();
-        let mut session = Session::spawn_with(Path::new("tmux"), &refs, size.cols, size.rows)?;
+        let mut session = Session::spawn_with_pixels(
+            Path::new("tmux"), &refs, size.cols, size.rows,
+            size.cols.saturating_mul(size.cell_width_px),
+            size.rows.saturating_mul(size.cell_height_px),
+        )?;
         session.tmux_name = Some(name);
         Ok(session)
     }
 
     fn make_pane(&mut self, session: Session, size: TextAreaSize) -> Pane {
-        let pane = Pane {
+        let mut pane = Pane {
             blocks: Default::default(),
             id: self.next_pane_id,
             engine: new_engine(size.cols, size.rows, self.config.scrollback),
@@ -624,6 +631,12 @@ impl App<'_> {
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now),
         };
+        pane.engine.set_cell_size(size.cell_width_px, size.cell_height_px);
+        pane.session.resize_with_pixels(
+            size.cols, size.rows,
+            size.cols.saturating_mul(size.cell_width_px),
+            size.rows.saturating_mul(size.cell_height_px),
+        );
         self.next_pane_id += 1;
         pane
     }
@@ -860,12 +873,17 @@ impl App<'_> {
             let cols = ((w / cell_w).floor() as u16).clamp(1, 1000);
             let rows = ((h / cell_h).floor() as u16).clamp(1, 1000);
             let pane = &mut self.tabs[tab_idx].panes[idx];
-            if pane.engine.columns() != usize::from(cols) || pane.engine.rows() != usize::from(rows)
+            let pixels_changed = pane.engine.cell_size() != (cell_w.ceil() as u16, cell_h.ceil() as u16);
+            pane.engine.set_cell_size(cell_w.ceil() as u16, cell_h.ceil() as u16);
+            if pane.engine.columns() != usize::from(cols) || pane.engine.rows() != usize::from(rows) || pixels_changed
             {
                 pane.engine.resize(cols, rows);
                 pane.scroll_offset = pane.scroll_offset.min(pane.engine.history_size());
                 pane.selection = None;
-                pane.session.resize(cols, rows);
+                pane.session.resize_with_pixels(
+                    cols, rows, cols.saturating_mul(cell_w.ceil() as u16),
+                    rows.saturating_mul(cell_h.ceil() as u16),
+                );
             }
         }
     }
@@ -1176,7 +1194,8 @@ impl App<'_> {
     }
 
     fn workspace_file(&self) -> Option<PathBuf> {
-        Config::workspace_path().map(|p| p.with_file_name("vulkan-workspace.toml"))
+        let filename = if self.config.tmux { "vulkan-workspace.toml" } else { "direct-workspace.toml" };
+        Config::workspace_path().map(|path| path.with_file_name(filename))
     }
 
     fn save_workspace(&self) {
@@ -1225,10 +1244,9 @@ impl App<'_> {
         }
     }
 
-    /// Restore tabs/pane trees saved by a previous run. Processes do not
-    /// survive: each leaf spawns a fresh shell (the very first leaf gets
-    /// the already-spawned session). Returns false (consuming nothing)
-    /// when no usable saved layout exists.
+    /// Restore the selected direct-shell or tmux workspace. Saved tmux names
+    /// reattach while direct panes start fresh processes. Return the initial
+    /// session when there is no usable saved layout.
     fn load_saved_workspace(
         &mut self,
         first_session: Option<Session>,
@@ -2228,6 +2246,24 @@ impl App<'_> {
                         anchor: caret,
                         focus: caret,
                     });
+                }
+                for (image_index, graphic) in pane.engine.graphics(pane.scroll_offset).into_iter().enumerate() {
+                    let image_id = NodeId(base | (2048 + image_index as u64));
+                    let mut image = Node::new(Role::Image);
+                    image.set_label(format!("Sixel image, {} by {} pixels", graphic.image.width, graphic.image.height));
+                    let x = rx + graphic.col as f32 * cell_w;
+                    let y = ry + graphic.row as f32 * cell_h;
+                    let w = graphic.image.width as f32 * cell_w / f32::from(graphic.cell_width);
+                    let h = graphic.image.height as f32 * cell_h / f32::from(graphic.cell_height);
+                    let left = x.max(rx);
+                    let top = y.max(ry);
+                    let right = (x + w).min(rx + snapshot.cols as f32 * cell_w);
+                    let bottom = (y + h).min(ry + snapshot.rows as f32 * cell_h);
+                    if right > left && bottom > top {
+                        image.set_bounds(Rect::new(left.into(), top.into(), right.into(), bottom.into()));
+                        nodes.push((image_id, image));
+                        children.push(image_id);
+                    }
                 }
                 terminal.set_children(children);
                 nodes.push((terminal_id, terminal));
@@ -3494,9 +3530,17 @@ impl ApplicationHandler<Event> for App<'_> {
                     (draws, scale)
                 };
                 let _ = scale;
+                let (cell_w, cell_h) = renderer::cell_size(&self.font, scale);
+                let graphics: Vec<_> = rects.iter().flat_map(|(idx, x, y, _, _)| {
+                    let pane = &self.tabs[self.active].panes[*idx];
+                    let width = pane.engine.columns() as f32 * cell_w;
+                    let height = pane.engine.rows() as f32 * cell_h;
+                    pane.engine.graphics(pane.scroll_offset).into_iter()
+                        .map(move |image| (image, *x, *y, width, height))
+                }).collect();
                 let renderer = self.renderer.as_mut().expect("window initialized");
                 let dividers: Vec<_> = dividers.iter().map(|d| d.rect).collect();
-                match renderer.draw(&self.font, &self.face, &panes_draw, &dividers, &self.config.theme, self.dirty) {
+                match renderer.draw(&self.font, &self.face, &panes_draw, &dividers, &graphics, &self.config.theme, self.dirty) {
                     Ok(true) => {
                         self.dirty = false;
                         if let Some(benchmark) = &mut self.latency {

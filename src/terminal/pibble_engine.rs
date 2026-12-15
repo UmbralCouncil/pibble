@@ -109,6 +109,7 @@ impl Default for Pen {
 struct LineBuf {
     cells: Vec<Cell>,
     wrapped: bool,
+    images: Vec<super::sixel::Graphic>,
 }
 
 impl LineBuf {
@@ -116,6 +117,7 @@ impl LineBuf {
         Self {
             cells: vec![Cell::blank(pen); cols],
             wrapped: false,
+            images: Vec::new(),
         }
     }
 }
@@ -212,6 +214,8 @@ pub struct PibbleEngine {
     events: Vec<EngineEvent>,
     osc_pending: Vec<u8>,
     processor: Processor<StdSyncHandler>,
+    sixel: super::sixel::Parser,
+    cell_size: (u16, u16),
     palette: std::collections::HashMap<usize, vte::ansi::Rgb>,
     keyboard_stack: Vec<u32>,
     generation: u64,
@@ -254,6 +258,8 @@ impl PibbleEngine {
             events: Vec::new(),
             osc_pending: Vec::new(),
             processor: Processor::new(),
+            sixel: Default::default(),
+            cell_size: (8, 16),
             palette: std::collections::HashMap::new(),
             keyboard_stack: Vec::new(),
             generation: 0,
@@ -263,8 +269,79 @@ impl PibbleEngine {
 
     fn advance_parser(&mut self, bytes: &[u8]) {
         let mut processor = std::mem::replace(&mut self.processor, Processor::new());
-        processor.advance(self, bytes);
+        let mut start = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            let image = self.sixel.advance(byte);
+            let sync_end = self.sixel.take_sync_end();
+            if image.is_some() || sync_end {
+                processor.advance(self, &bytes[start..=index]);
+                // The ANSI driver buffers synchronized updates. Apply its
+                // queued cursor moves before anchoring this separately decoded image.
+                // Also flush a complete ESU at the end of a PTY read: vte's
+                // sync scanner otherwise needs one more byte to recognize it.
+                if processor.sync_bytes_count() != 0 {
+                    processor.stop_sync(self);
+                }
+                if let Some(image) = image {
+                    self.insert_sixel(image);
+                }
+                start = index + 1;
+            }
+        }
+        processor.advance(self, &bytes[start..]);
         self.processor = processor;
+    }
+
+    fn insert_sixel(&mut self, image: super::sixel::Image) {
+        let bytes: usize = self
+            .main
+            .lines
+            .iter()
+            .chain(self.alt.lines.iter())
+            .flat_map(|line| &line.images)
+            .map(|graphic| graphic.image.pixels.len())
+            .sum();
+        let count: usize = self
+            .main
+            .lines
+            .iter()
+            .chain(self.alt.lines.iter())
+            .map(|line| line.images.len())
+            .sum();
+        if bytes + image.pixels.len() > 64 * 1024 * 1024 || count >= 256 {
+            for line in self.main.lines.iter_mut().chain(self.alt.lines.iter_mut()) {
+                line.images.clear();
+            }
+        }
+        let rows = (image.height as usize).div_ceil(usize::from(self.cell_size.1));
+        let display_mode = self.private_modes.contains(&80);
+        let abs = if display_mode {
+            self.history()
+        } else {
+            self.cursor_abs().0
+        };
+        let col = if display_mode { 0 } else { self.cursor_col };
+        self.erase_graphics(
+            abs,
+            col,
+            col + (image.width as usize).div_ceil(usize::from(self.cell_size.0)),
+        );
+        let graphic = super::sixel::Graphic {
+            image: std::sync::Arc::new(image),
+            col,
+            row: 0,
+            cell_width: self.cell_size.0,
+            cell_height: self.cell_size.1,
+        };
+        self.line_mut(abs).images.push(graphic);
+        if display_mode {
+            return;
+        }
+        for _ in 0..rows {
+            self.linefeed();
+        }
+        self.cursor_col = 0;
+        self.pending_wrap = false;
     }
 
     /// Char offset of the cursor in *untrimmed* line coordinates.
@@ -443,6 +520,7 @@ impl PibbleEngine {
     }
 
     fn blank_range(&mut self, abs: usize, range: std::ops::Range<usize>) {
+        self.erase_graphics(abs, range.start, range.end);
         // Expand to wide/spacer partners so no half-wide cell survives.
         let mut start = range.start.min(self.cols);
         let mut end = range.end.min(self.cols);
@@ -473,6 +551,23 @@ impl PibbleEngine {
             if line.cells[col].wide && (col + 1 >= cols || !line.cells[col + 1].spacer) {
                 line.cells[col].wide = false;
             }
+        }
+    }
+
+    fn erase_graphics(&mut self, row: usize, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        for (anchor, line) in self.buf_mut().lines.iter_mut().enumerate() {
+            line.images.retain(|graphic| {
+                let rows =
+                    (graphic.image.height as usize).div_ceil(usize::from(graphic.cell_height));
+                let cols = (graphic.image.width as usize).div_ceil(usize::from(graphic.cell_width));
+                !(anchor <= row
+                    && row < anchor + rows
+                    && graphic.col < end
+                    && start < graphic.col + cols)
+            });
         }
     }
 
@@ -919,6 +1014,7 @@ fn known_private_mode(raw: u16) -> bool {
     matches!(
         raw,
         1 | 3
+            | 80
             | 6
             | 7
             | 12
@@ -983,10 +1079,20 @@ fn reflow(
 ) -> (VecDeque<LineBuf>, (usize, usize)) {
     // Group physical lines into logical lines by the wrapped flag.
     let mut logicals: Vec<Vec<Cell>> = Vec::new();
+    let mut logical_graphics: std::collections::HashMap<
+        usize,
+        Vec<(usize, super::sixel::Graphic)>,
+    > = Default::default();
     let mut phys_logical: Vec<usize> = Vec::with_capacity(lines.len());
     let mut cur: Vec<Cell> = Vec::new();
     for line in &lines {
         phys_logical.push(logicals.len());
+        for image in &line.images {
+            logical_graphics
+                .entry(logicals.len())
+                .or_default()
+                .push((cur.len() + image.col, image.clone()));
+        }
         cur.extend(line.cells.iter().cloned());
         if !line.wrapped {
             logicals.push(std::mem::take(&mut cur));
@@ -1110,15 +1216,25 @@ fn reflow(
             out.push(LineBuf {
                 wrapped: sidx != last,
                 cells: seg,
+                images: Vec::new(),
             });
+        }
+        if let Some(images) = logical_graphics.remove(&lidx) {
+            for (offset, mut image) in images {
+                let row = (offset / new_cols).min(out.len() - logical_start - 1);
+                image.col = offset % new_cols;
+                out[logical_start + row].images.push(image);
+            }
         }
     }
 
     // When a split shortens the viewport, discard unused rows below the
     // cursor before moving its line into scrollback.
-    while out.len().saturating_sub(new_rows) > new_cursor_abs
+    while out.len() > new_rows
+        && out.len() - 1 > new_cursor_abs
         && out.last().is_some_and(|line| {
-            !line.wrapped
+            line.images.is_empty()
+                && !line.wrapped
                 && line
                     .cells
                     .iter()
@@ -1403,6 +1519,9 @@ impl Handler for PibbleEngine {
                 let cols = self.cols;
                 let rows = self.rows;
                 for r in hist..(hist + rows) {
+                    self.erase_graphics(r, 0, cols);
+                }
+                for r in hist..(hist + rows) {
                     let line = self.line_mut(r);
                     *line = LineBuf::blank(cols, &pen);
                 }
@@ -1444,7 +1563,9 @@ impl Handler for PibbleEngine {
         let cols = self.cols as u16;
         let rows = self.rows as u16;
         let scrollback = self.scrollback;
+        let cell_size = self.cell_size;
         *self = PibbleEngine::new(cols, rows, scrollback);
+        self.cell_size = cell_size;
     }
 
     fn reverse_index(&mut self) {
@@ -1630,7 +1751,7 @@ impl Handler for PibbleEngine {
 
     fn identify_terminal(&mut self, intermediate: Option<char>) {
         match intermediate {
-            None => self.reply(b"\x1b[?6c".to_vec()),
+            None => self.reply(b"\x1b[?62;4c".to_vec()),
             // Intentional divergence from the previous engine (which
             // reported its own version): Pibble identifies as itself.
             Some('>') => self.reply(b"\x1b[>0;100;1c".to_vec()),
@@ -1757,6 +1878,33 @@ impl Handler for PibbleEngine {
 }
 
 impl TerminalEngine for PibbleEngine {
+    fn set_cell_size(&mut self, width: u16, height: u16) {
+        self.cell_size = (width.max(1), height.max(1));
+    }
+    fn cell_size(&self) -> (u16, u16) {
+        self.cell_size
+    }
+
+    fn graphics(&self, scroll_offset: usize) -> Vec<super::sixel::Graphic> {
+        let top = self
+            .history()
+            .saturating_sub(scroll_offset.min(self.history()));
+        self.buf()
+            .lines
+            .iter()
+            .enumerate()
+            .flat_map(|(row, line)| {
+                line.images.iter().filter_map(move |graphic| {
+                    let mut result = graphic.clone();
+                    result.row = row as isize - top as isize;
+                    let height =
+                        (result.image.height as usize).div_ceil(usize::from(result.cell_height));
+                    (result.row < self.rows as isize && result.row + height as isize > 0)
+                        .then_some(result)
+                })
+            })
+            .collect()
+    }
     fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent> {
         self.generation = self.generation.wrapping_add(1);
         // OSC 133 interception: the vte Handler interface never sees OSC

@@ -289,6 +289,13 @@ pub enum SemanticKind {
 /// implemented by the Pibble-owned engine (`pibble_engine`); the widget,
 /// renderer, and accessibility layers depend only on this trait.
 pub trait TerminalEngine {
+    fn set_cell_size(&mut self, _width: u16, _height: u16) {}
+    fn cell_size(&self) -> (u16, u16) {
+        (0, 0)
+    }
+    fn graphics(&self, _scroll_offset: usize) -> Vec<sixel::Graphic> {
+        Vec::new()
+    }
     /// Feed PTY bytes; returns engine events (replies, title, ...) in order.
     fn feed(&mut self, bytes: &[u8]) -> Vec<EngineEvent>;
     fn resize(&mut self, cols: u16, rows: u16);
@@ -367,6 +374,7 @@ pub fn mouse_report(button: u32, col: i32, row: i32, sgr: bool, release: bool) -
 }
 
 pub mod pibble_engine;
+pub mod sixel;
 
 /// Construct the Pibble-owned engine as a trait object.
 pub fn new_pibble_engine(cols: u16, rows: u16, scrollback: usize) -> Box<dyn TerminalEngine> {

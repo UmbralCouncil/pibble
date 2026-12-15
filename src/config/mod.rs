@@ -62,6 +62,7 @@ pub struct Config {
     pub rows: u16,
     pub scrollback: usize,
     pub shell: Option<String>,
+    pub tmux: bool,
     /// Allow applications to read/write the clipboard via OSC 52.
     /// Default false (deny).
     pub clipboard_from_apps: bool,
@@ -84,6 +85,7 @@ impl Default for Config {
             rows: 24,
             scrollback: 20_000,
             shell: None,
+            tmux: true,
             clipboard_from_apps: false,
             lua_actions: None,
             ssh_host: None,
@@ -207,6 +209,11 @@ impl Config {
                     Ok(v) => config.scrollback = v,
                     _ => eprintln!("pibble config: invalid scrollback: {value:?}"),
                 },
+                "tmux" => match value {
+                    "true" | "yes" | "1" => config.tmux = true,
+                    "false" | "no" | "0" => config.tmux = false,
+                    _ => eprintln!("pibble config: invalid tmux: {value:?}"),
+                },
                 "clipboard_from_apps" => match value {
                     "true" | "yes" | "1" => config.clipboard_from_apps = true,
                     "false" | "no" | "0" => config.clipboard_from_apps = false,
@@ -222,6 +229,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmux_defaults_enabled_and_accepts_explicit_tui_values() {
+        assert!(Config::default().tmux);
+        assert!(!Config::parse("tmux = \"false\"\n").tmux);
+        assert!(Config::parse("tmux = \"true\"\n").tmux);
+        assert!(Config::parse("tmux = invalid\n").tmux);
+    }
 
     #[test]
     fn defaults() {

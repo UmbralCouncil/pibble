@@ -18,10 +18,13 @@ Layers with no upward dependencies:
 | Command blocks | `src/command_blocks.rs` | OSC 133 semantic command tracking |
 | UI contracts | `src/ui.rs` | Frontend-neutral top-bar/palette action definitions |
 
-Every pane — tab or split leaf — is a **tmux client** started on a PTY via
-`spawn_persistent` (`src/frontend/main.rs`). Tmux is therefore a hard
-runtime dependency for normal panes; there is no direct-shell fallback in
-the native frontend.
+Tmux is enabled by default for detachable panes. In `pibble config`, choose
+**Terminal settings → Use tmux for detachable sessions** to enable or disable
+it, then restart Pibble. `tmux = false` opens local shells and SSH in direct
+PTYs. Direct and tmux layouts have separate workspace files, so toggling the
+setting preserves the saved tmux session mapping. Direct shells end when
+their panes close. The Sessions button and explicit `--session` command
+remain available for attaching to tmux sessions.
 
 ## Terminal engine
 
@@ -48,6 +51,16 @@ the native frontend.
   keyboard mode stack reports. Cursor style/mouse-cursor/SCP are no-ops.
 
 ## Protocols surfaced to applications
+
+- **Sixel graphics** — inline RGB/HLS palette images, repeat encoding,
+  raster dimensions, transparency, and sixel bands. Images follow scrollback,
+  are clipped to their pane, and are exposed as labeled images through
+  AccessKit. The current decoder uses square pixels and a 256-color palette,
+  with a 2048×2048 pixel limit, a 4 MiB encoded payload limit, and a combined
+  64 MiB / 256-placement retention budget. Reaching the retention budget
+  clears older images. A tmux build with Sixel support can forward images;
+  restoring previously printed images after detaching and reattaching is
+  not guaranteed. Applications may need to redraw them.
 
 - **OSC 0/2** window titles (+ CSI 22/23t title stack).
 - **OSC 8 hyperlinks** — stored per cell; click-to-open is not implemented
@@ -97,8 +110,9 @@ the native frontend.
   session alive; closing via the close commands kills it.
 - Layout persistence: `vulkan-workspace.toml` (active tab, pane trees,
   focus position, tmux session names) saved on structural/focus changes
-  and restored at startup with freshly spawned shells — layouts survive,
-  processes do not (except tmux sessions in `--session` mode).
+  and restored at startup by reattaching to surviving tmux sessions.
+  With tmux disabled, `direct-workspace.toml` restores the layout with
+  freshly spawned shells; direct shell processes do not survive closing.
 
 ## Top bar, search, palette, SSH
 
@@ -188,7 +202,7 @@ CLI (`src/frontend/main.rs`):
 
 Config (`$XDG_CONFIG_HOME/pibble/config.toml`): `font`, `columns` (80),
 `rows` (24), `scrollback` (20000), `shell`, `ssh`, `clipboard_from_apps`
-(false), `lua_actions`, `profile.<name> = host [port]`. Invalid values
+(false), `tmux` (true), `lua_actions`, `profile.<name> = host [port]`. Invalid values
 fall back to defaults. Environment: `SHELL`/`PIBBLE_SHELL`,
 `PIBBLE_PREVIEW_FONT` (font file override), `WGPU_BACKEND`.
 
@@ -234,4 +248,5 @@ accent when focused. It is driven by whichever layer owns the history:
   derives versions from `Cargo.toml` at build time.
 - Runtime deps of the shipped binary: a Wayland/X11 compositor, a
   Vulkan ICD or EGL (mesa llvmpipe suffices), fontconfig (`fc-match`)
-  for font-family lookup, tmux for pane sessions, OpenSSH for SSH panes.
+  for font-family lookup, tmux when detachable sessions are enabled,
+  OpenSSH for SSH panes.

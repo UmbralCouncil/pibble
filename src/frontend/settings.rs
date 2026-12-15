@@ -14,6 +14,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("ssh", "Default SSH destination"),
     ("clipboard_from_apps", "Allow application clipboard access"),
     ("lua_actions", "Lua actions file"),
+    ("tmux", "Use tmux for detachable sessions"),
 ];
 
 // dialog draws on stderr. Its stdout carries only the accepted value.
@@ -120,6 +121,7 @@ fn settings(path: &Path) -> io::Result<()> {
             c.ssh_host.unwrap_or_default(),
             c.clipboard_from_apps.to_string(),
             c.lua_actions.unwrap_or_default(),
+            c.tmux.to_string(),
         ];
         let items = SETTINGS
             .iter()
@@ -152,13 +154,17 @@ fn settings(path: &Path) -> io::Result<()> {
         let key = SETTINGS[i].0;
         let mut draft = values[i].clone();
         loop {
-            let value = if key == "clipboard_from_apps" {
+            let value = if matches!(key, "clipboard_from_apps" | "tmux") {
                 menu(
                     &selected,
-                    "Allow terminal applications to access the clipboard?",
+                    if key == "tmux" {
+                        "Use tmux for newly opened panes? Restart Pibble to apply."
+                    } else {
+                        "Allow terminal applications to access the clipboard?"
+                    },
                     &[
-                        ("false".into(), "Deny".into()),
-                        ("true".into(), "Allow".into()),
+                        ("false".into(), "Disabled".into()),
+                        ("true".into(), "Enabled".into()),
                     ],
                     &draft,
                 )?
@@ -459,7 +465,7 @@ pub fn sessions() -> io::Result<()> {
                 screen.write_all(b"\x1b[0m\x1b[2J\x1b[H")?;
                 screen.flush()?;
                 return Err(Command::new("tmux")
-                    .args(["-T", "extkeys", "attach-session", "-t", &id])
+                    .args(["-T", "extkeys,sixel", "attach-session", "-t", &id])
                     .exec());
             }
             Some("Kill") => {

@@ -195,13 +195,24 @@ impl Session {
         cols: u16,
         rows: u16,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_pixels(program, args, cols, rows, 0, 0)
+    }
+
+    pub fn spawn_with_pixels(
+        program: &Path,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> std::io::Result<Self> {
         let system = native_pty_system();
         let pair = system
             .openpty(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
@@ -410,6 +421,10 @@ impl Session {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
+        self.resize_with_pixels(cols, rows, 0, 0);
+    }
+
+    pub fn resize_with_pixels(&self, cols: u16, rows: u16, pixel_width: u16, pixel_height: u16) {
         if cols == 0 || rows == 0 {
             return;
         }
@@ -418,8 +433,8 @@ impl Session {
                 let _ = m.resize(PtySize {
                     rows,
                     cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
+                    pixel_width,
+                    pixel_height,
                 });
             }
         }
