@@ -45,6 +45,48 @@ impl Default for Theme {
     }
 }
 
+impl Theme {
+    pub fn preset(name: &str) -> Option<Self> {
+        let mut theme = Self::default();
+        let colors = match name {
+            "dark" => return Some(theme),
+            "light" => ["#f7f7f2", "#24292f", "#0969da", "#c8ddf0", "#d6e8f7", "#e8edf2", "#edf2f7", "#e8edf2", "#b6c2ce", "#f8c26a", "#ffe7a8"],
+            "amoled" => ["#000000", "#eeeeee", "#8ab4f8", "#303030", "#181818", "#101010", "#151515", "#101010", "#555555", "#8c6d25", "#493a16"],
+            "solarized-dark" => ["#002b36", "#839496", "#268bd2", "#073642", "#073642", "#003541", "#073642", "#073642", "#586e75", "#b58900", "#6c6200"],
+            "solarized-light" => ["#fdf6e3", "#657b83", "#268bd2", "#eee8d5", "#eee8d5", "#f5efdf", "#eee8d5", "#eee8d5", "#93a1a1", "#b58900", "#e8d89a"],
+            _ => return None,
+        };
+        for (key, value) in Self::COLOR_KEYS.iter().zip(colors) {
+            theme.set_color(key, parse_hex_color(value).unwrap());
+        }
+        Some(theme)
+    }
+
+    pub const COLOR_KEYS: [&'static str; 11] = ["bg", "fg", "cursor", "selection_bg", "tab_active_bg", "tab_inactive_bg", "button_bg", "palette_bg", "divider", "search_current_bg", "search_match_bg"];
+
+    pub fn color(&self, key: &str) -> Option<Rgb> {
+        Some(match key {
+            "bg" => self.bg, "fg" => self.fg, "cursor" => self.cursor,
+            "selection_bg" => self.selection_bg, "tab_active_bg" => self.tab_active_bg,
+            "tab_inactive_bg" => self.tab_inactive_bg, "button_bg" => self.button_bg,
+            "palette_bg" => self.palette_bg, "divider" => self.divider,
+            "search_current_bg" => self.search_current_bg, "search_match_bg" => self.search_match_bg,
+            _ => return None,
+        })
+    }
+
+    pub fn set_color(&mut self, key: &str, color: Rgb) {
+        match key {
+            "bg" => self.bg = color, "fg" => self.fg = color, "cursor" => self.cursor = color,
+            "selection_bg" => self.selection_bg = color, "tab_active_bg" => self.tab_active_bg = color,
+            "tab_inactive_bg" => self.tab_inactive_bg = color, "button_bg" => self.button_bg = color,
+            "palette_bg" => self.palette_bg = color, "divider" => self.divider = color,
+            "search_current_bg" => self.search_current_bg = color, "search_match_bg" => self.search_match_bg = color,
+            _ => {},
+        }
+    }
+}
+
 /// Parse `#rrggbb` or `rrggbb` into an `Rgb`.
 fn parse_hex_color(value: &str) -> Option<Rgb> {
     let hex = value.strip_prefix('#').unwrap_or(value);
@@ -63,6 +105,7 @@ pub struct Config {
     pub scrollback: usize,
     pub shell: Option<String>,
     pub tmux: bool,
+    pub logo: bool,
     /// Allow applications to read/write the clipboard via OSC 52.
     /// Default false (deny).
     pub clipboard_from_apps: bool,
@@ -86,6 +129,7 @@ impl Default for Config {
             scrollback: 20_000,
             shell: None,
             tmux: true,
+            logo: true,
             clipboard_from_apps: false,
             lua_actions: None,
             ssh_host: None,
@@ -176,6 +220,7 @@ impl Config {
                         eprintln!("pibble config: invalid ssh host: {value:?}");
                     }
                 }
+                "theme" => if let Some(theme) = Theme::preset(value) { config.theme = theme; },
                 key if key.starts_with("theme.") => {
                     let name = &key[6..];
                     let Some(color) = parse_hex_color(value) else {
@@ -213,6 +258,11 @@ impl Config {
                     "true" | "yes" | "1" => config.tmux = true,
                     "false" | "no" | "0" => config.tmux = false,
                     _ => eprintln!("pibble config: invalid tmux: {value:?}"),
+                },
+                "logo" => match value {
+                    "true" | "yes" | "1" => config.logo = true,
+                    "false" | "no" | "0" => config.logo = false,
+                    _ => eprintln!("pibble config: invalid logo: {value:?}"),
                 },
                 "clipboard_from_apps" => match value {
                     "true" | "yes" | "1" => config.clipboard_from_apps = true,

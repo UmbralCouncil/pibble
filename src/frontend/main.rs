@@ -1421,7 +1421,7 @@ impl App<'_> {
 
     fn visible_tabs(&self) -> Range<usize> {
         let columns = usize::from(self.grid_size().cols);
-        let count = ((columns.saturating_sub(BRAND_CELLS + 3)) / TAB_CELLS)
+        let count = ((columns.saturating_sub(self.brand_cells() + 3)) / TAB_CELLS)
             .max(1)
             .min(self.tabs.len());
         let first = self
@@ -1429,6 +1429,10 @@ impl App<'_> {
             .saturating_sub(count - 1)
             .min(self.tabs.len() - count);
         first..first + count
+    }
+
+    fn brand_cells(&self) -> usize {
+        if self.config.logo { BRAND_CELLS } else { 0 }
     }
 
     fn bar_buttons(&self) -> Vec<(BarButton, &'static str, usize)> {
@@ -1508,27 +1512,19 @@ impl App<'_> {
                 offset: 0,
             }));
         };
-        label(&" ".repeat(BRAND_CELLS), self.config.theme.bg);
+        label(&" ".repeat(self.brand_cells()), self.config.theme.bg);
         for index in self.visible_tabs() {
-            let bg = if index == self.active {
-                self.config.theme.tab_active_bg
-            } else {
-                self.config.theme.tab_inactive_bg
-            };
+            let bg = self.config.theme.bg;
             let number = self.tabs[index].id;
             let text = if number < 10_000 {
-                format!(" {number:>4} ")
+                if index == self.active { format!("[{number:>4}]") } else { format!(" {number:>4} ") }
             } else {
                 "  …   ".into()
             };
             label(&text, bg);
         }
-        for (btn, text, _) in self.bar_buttons() {
-            let bg = if btn == BarButton::NewTab {
-                self.config.theme.tab_inactive_bg
-            } else {
-                self.config.theme.button_bg
-            };
+        for (_, text, _) in self.bar_buttons() {
+            let bg = self.config.theme.bg;
             label(text, bg);
         }
         cells.truncate(columns);
@@ -1898,7 +1894,7 @@ impl App<'_> {
         if position.x >= pad && position.y >= pad {
             let column = ((position.x - pad) / f64::from(w)).floor() as usize;
             let tabs = self.visible_tabs();
-            let Some(column) = column.checked_sub(BRAND_CELLS) else {
+            let Some(column) = column.checked_sub(self.brand_cells()) else {
                 return true;
             };
             let slot = column / TAB_CELLS;
@@ -1990,6 +1986,7 @@ impl App<'_> {
             }
         }
         self.link_targets = link_map;
+        let brand_cells = self.brand_cells();
         let Some(adapter) = self.access.as_mut() else {
             return;
         };
@@ -2026,7 +2023,7 @@ impl App<'_> {
                 node.add_action(Action::Click);
                 if visible.contains(&index) {
                     node.set_bounds(tab_bounds(
-                        BRAND_CELLS + (index - visible.start) * TAB_CELLS,
+                        brand_cells + (index - visible.start) * TAB_CELLS,
                         TAB_CELLS,
                     ));
                 }
@@ -2034,7 +2031,7 @@ impl App<'_> {
                 nodes.push((tab.node_id(), node));
             }
             let cols = cols_grid;
-            let mut btn_start = BRAND_CELLS + visible.len() * TAB_CELLS;
+            let mut btn_start = brand_cells + visible.len() * TAB_CELLS;
             for &(btn, _label, width) in &bar_buttons {
                 if btn_start >= cols {
                     break;
@@ -3540,7 +3537,7 @@ impl ApplicationHandler<Event> for App<'_> {
                 }).collect();
                 let renderer = self.renderer.as_mut().expect("window initialized");
                 let dividers: Vec<_> = dividers.iter().map(|d| d.rect).collect();
-                match renderer.draw(&self.font, &self.face, &panes_draw, &dividers, &graphics, &self.config.theme, self.dirty) {
+                match renderer.draw(&self.font, &self.face, &panes_draw, &dividers, &graphics, &self.config.theme, self.config.logo, self.dirty) {
                     Ok(true) => {
                         self.dirty = false;
                         if let Some(benchmark) = &mut self.latency {

@@ -1,5 +1,5 @@
 //! Keyboard-driven configuration dialogs running in the caller's terminal.
-use pibble::config::{valid_host, Config};
+use pibble::config::{valid_host, Config, Theme};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -15,6 +15,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("clipboard_from_apps", "Allow application clipboard access"),
     ("lua_actions", "Lua actions file"),
     ("tmux", "Use tmux for detachable sessions"),
+    ("logo", "Show Pibble logo"),
 ];
 
 // dialog draws on stderr. Its stdout carries only the accepted value.
@@ -122,6 +123,7 @@ fn settings(path: &Path) -> io::Result<()> {
             c.clipboard_from_apps.to_string(),
             c.lua_actions.unwrap_or_default(),
             c.tmux.to_string(),
+            c.logo.to_string(),
         ];
         let items = SETTINGS
             .iter()
@@ -154,11 +156,13 @@ fn settings(path: &Path) -> io::Result<()> {
         let key = SETTINGS[i].0;
         let mut draft = values[i].clone();
         loop {
-            let value = if matches!(key, "clipboard_from_apps" | "tmux") {
+            let value = if matches!(key, "clipboard_from_apps" | "tmux" | "logo") {
                 menu(
                     &selected,
                     if key == "tmux" {
                         "Use tmux for newly opened panes? Restart Pibble to apply."
+                    } else if key == "logo" {
+                        "Show the Pibble logo? Restart Pibble to apply."
                     } else {
                         "Allow terminal applications to access the clipboard?"
                     },
@@ -189,6 +193,50 @@ fn settings(path: &Path) -> io::Result<()> {
                 break;
             }
             message("Invalid value", "Enter a valid value for this setting.")?;
+        }
+    }
+}
+
+fn appearance(path: &Path) -> io::Result<()> {
+    loop {
+        let text = read(path)?;
+        let config = Config::parse(&text);
+        let preset = text.lines().filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "theme").then(|| value.trim().trim_matches('"').to_string())
+        }).last().unwrap_or_else(|| "dark".into());
+        let Some(choice) = menu("Appearance", "Choose a theme or edit its colors.", &[
+            ("Preset".into(), preset),
+            ("Colors".into(), "Edit individual theme colors".into()),
+        ], "Preset")? else { return Ok(()) };
+        if choice == "Preset" {
+            let choices = ["dark", "light", "amoled", "solarized-dark", "solarized-light"]
+                .map(|name| (name.into(), name.replace('-', " ")));
+            if let Some(name) = menu("Theme preset", "Select a preset. Restart Pibble to apply.", &choices, "dark")? {
+                let parent = path.parent().unwrap();
+                std::fs::create_dir_all(parent)?;
+                let mut file = tempfile::NamedTempFile::new_in(parent)?;
+                for line in text.lines() {
+                    let key = line.split_once('=').map(|(key, _)| key.trim()).unwrap_or("");
+                    if key != "theme" && !key.starts_with("theme.") { writeln!(file, "{line}")?; }
+                }
+                writeln!(file, "theme = \"{name}\"")?;
+                file.persist(path)?;
+            }
+        } else {
+            let items: Vec<_> = Theme::COLOR_KEYS.iter().map(|&key| {
+                let pibble::terminal::Rgb(r, g, b) = config.theme.color(key).unwrap();
+                (key.into(), format!("#{r:02x}{g:02x}{b:02x}"))
+            }).collect();
+            if let Some(key) = menu("Theme colors", "Select a color to edit.", &items, "bg")? {
+                let current = items.iter().find(|(name, _)| name == &key).unwrap().1.as_str();
+                if let Some(value) = input(&key, "Enter a six-digit hex color (#RRGGBB). Restart Pibble to apply.", current)? {
+                    let hex = value.strip_prefix('#').unwrap_or(&value);
+                    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        update(path, &format!("theme.{key}"), &format!("#{hex}"))?;
+                    } else { message("Invalid color", "Use #RRGGBB or RRGGBB.")?; }
+                }
+            }
         }
     }
 }
@@ -383,6 +431,7 @@ pub fn edit() -> io::Result<()> {
             "SSH profiles".into(),
             "Add, edit or delete a connection".into(),
         ),
+        ("Appearance".into(), "Theme presets and custom colors".into()),
         ("Quit".into(), "Return to terminal".into()),
     ];
     let mut selected = String::new();
@@ -395,6 +444,7 @@ pub fn edit() -> io::Result<()> {
         match choice.as_str() {
             "Terminal settings" => settings(&path)?,
             "SSH profiles" => profiles(&path, false)?,
+            "Appearance" => appearance(&path)?,
             _ => break,
         }
         selected = choice;

@@ -651,6 +651,7 @@ impl Renderer {
         dividers: &[(f32, f32, f32, f32)],
         graphics: &[GraphicDraw],
         theme: &Theme,
+        show_logo: bool,
         scale: f64,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<Frame, Box<dyn Error>> {
@@ -730,6 +731,7 @@ impl Renderer {
             ));
         }
         let (cw, ch) = cell_size(font, scale);
+        if show_logo {
         let slot = super::BRAND_CELLS as f32 * cw;
         let side = ch.min(slot);
         let mut logo = solid_quad(
@@ -744,6 +746,7 @@ impl Renderer {
         // Negative U coordinates select the full-color logo in the shader.
         logo.uv = [-2.0, 0.0, -1.0, 1.0];
         quads.push(logo);
+        }
         let overlay_start = quads.len() as u32;
         if !graphics.is_empty() {
             // Keep pane focus and scroll controls visible above image pixels.
@@ -892,6 +895,7 @@ impl Renderer {
         dividers: &[(f32, f32, f32, f32)],
         graphics: &[GraphicDraw],
         theme: &Theme,
+        show_logo: bool,
         dirty: bool,
     ) -> Result<bool, Box<dyn Error>> {
         let size = self.window.inner_size();
@@ -906,7 +910,7 @@ impl Renderer {
                 .is_none_or(|frame| frame.scale != scale || frame.size != size)
         {
             self.frame =
-                Some(self.make_frame(font, face, panes, dividers, graphics, theme, scale, size)?);
+                Some(self.make_frame(font, face, panes, dividers, graphics, theme, show_logo, scale, size)?);
         }
         if !self.configured || self.config.width != size.width || self.config.height != size.height
         {

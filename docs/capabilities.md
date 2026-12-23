@@ -191,6 +191,14 @@ AccessKit tree (bridges to AT-SPI2 on Linux):
 
 ## CLI and configuration
 
+`pibble config` offers a logo toggle and theme presets (dark, light,
+AMOLED, Solarized Dark, Solarized Light). Appearance → Colors edits each
+theme color as a hex value. The config file accepts `logo = false`,
+`theme = "solarized-dark"`, and `theme.bg = "#002b36"` style overrides.
+Restart Pibble after changing appearance settings.
+
+The tab bar uses a flat background and brackets the active tab.
+
 CLI (`src/frontend/main.rs`):
 
 - `pibble` — restore workspace or spawn the configured shell/SSH.
