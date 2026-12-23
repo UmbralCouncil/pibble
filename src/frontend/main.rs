@@ -24,7 +24,7 @@ use pibble::{
     pty::{Session, SessionEvent},
     terminal::{
         mouse_report, new_engine, resolve_color, CellSnap, ClipboardKind, CursorPos, EngineEvent,
-        Rgb, Snapshot, TerminalEngine, TextAreaSize, DEFAULT_BG,
+        Rgb, Snapshot, TerminalEngine, TextAreaSize, DEFAULT_BG, DEFAULT_FG,
     },
 };
 use renderer::Renderer;
@@ -743,7 +743,7 @@ impl App<'_> {
         let scale = window.scale_factor();
         let pad = renderer::font_px(scale) * 2.0;
         let (w, h) = renderer::cell_size(&self.font, scale);
-        let full_rows = (((size.height as f32 - pad - h) / h).floor() as u16).clamp(1, 1000);
+        let full_rows = (((size.height as f32 - pad) / h).floor() as u16).clamp(1, 1000);
         TextAreaSize {
             cols: (((size.width as f32 - pad) / w).floor() as u16).clamp(1, 1000),
             rows: full_rows.saturating_sub(self.overlay_rows() as u16).max(1),
@@ -842,10 +842,6 @@ impl App<'_> {
             &mut dividers,
             &mut Vec::new(),
         );
-        for (_, _, y, _, h) in &mut panes {
-            *y += cell_h;
-            *h = (*h - cell_h).max(cell_h);
-        }
         (panes, dividers)
     }
 
@@ -1514,17 +1510,25 @@ impl App<'_> {
         };
         label(&" ".repeat(self.brand_cells()), self.config.theme.bg);
         for index in self.visible_tabs() {
-            let bg = self.config.theme.bg;
+            let bg = if index == self.active {
+                self.config.theme.tab_active_bg
+            } else {
+                self.config.theme.tab_inactive_bg
+            };
             let number = self.tabs[index].id;
             let text = if number < 10_000 {
-                if index == self.active { format!("[{number:>4}]") } else { format!(" {number:>4} ") }
+                format!(" {number:>4} ")
             } else {
                 "  …   ".into()
             };
             label(&text, bg);
         }
-        for (_, text, _) in self.bar_buttons() {
-            let bg = self.config.theme.bg;
+        for (btn, text, _) in self.bar_buttons() {
+            let bg = if btn == BarButton::NewTab {
+                self.config.theme.tab_inactive_bg
+            } else {
+                self.config.theme.button_bg
+            };
             label(text, bg);
         }
         cells.truncate(columns);
@@ -3455,23 +3459,17 @@ impl ApplicationHandler<Event> for App<'_> {
                         }
                         None => {}
                     }
-                    for (order, (idx, x, y, w, _)) in rects.iter().enumerate() {
-                        let (cell_w, cell_h) = renderer::cell_size(&self.font, scale);
-                        let label = self.text_row_snapshot(
-                            &format!("Pane {}", order + 1),
-                            self.config.theme.palette_bg,
-                            (*w / cell_w).floor().max(1.0) as usize,
-                            None,
-                        );
-                        draws.push((label, *x, *y - cell_h, false, None));
+                    for (idx, x, y, _, _) in &rects {
                         let pane = &self.tabs[self.active].panes[*idx];
                         let mut snap = pane.engine.snapshot(pane.scroll_offset);
-                        // Engine resolves named-default backgrounds to the
-                        // built-in palette; remap them to the theme bg so
-                        // the whole cell area follows the theme.
+                        // Engine resolves named-default colors to the built-in
+                        // palette; remap both for the selected theme.
                         for cell in snap.lines.iter_mut().flatten() {
                             if cell.bg == DEFAULT_BG {
                                 cell.bg = self.config.theme.bg;
+                            }
+                            if cell.fg == DEFAULT_FG {
+                                cell.fg = self.config.theme.fg;
                             }
                         }
                         if *idx != self.tabs[self.active].focused {

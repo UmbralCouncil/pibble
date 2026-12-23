@@ -197,7 +197,8 @@ theme color as a hex value. The config file accepts `logo = false`,
 `theme = "solarized-dark"`, and `theme.bg = "#002b36"` style overrides.
 Restart Pibble after changing appearance settings.
 
-The tab bar uses a flat background and brackets the active tab.
+Pane header strips and visible split divider bars are removed. The
+focused pane's thin outline remains.
 
 CLI (`src/frontend/main.rs`):
 

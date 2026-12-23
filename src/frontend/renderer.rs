@@ -727,7 +727,7 @@ impl Renderer {
                 dh,
                 size.width,
                 size.height,
-                theme.divider,
+                theme.bg,
             ));
         }
         let (cw, ch) = cell_size(font, scale);
