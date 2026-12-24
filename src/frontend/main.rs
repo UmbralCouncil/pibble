@@ -193,6 +193,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         mode: None,
         link_targets: std::collections::HashMap::new(),
         config,
+        config_text: Config::config_path().and_then(|p| std::fs::read_to_string(p).ok()),
+        last_config_check: Instant::now(),
         command,
         renderer: None,
         error: None,
@@ -237,6 +239,8 @@ struct App<'font> {
     font: Font,
     face: rustybuzz::Face<'font>,
     config: Config,
+    config_text: Option<String>,
+    last_config_check: Instant,
     command: Vec<String>,
     tabs: Vec<Tab>,
     active: usize,
@@ -294,8 +298,8 @@ enum PaneTree {
     },
 }
 
-const MAX_PANE_DEPTH: usize = 2;
-const MAX_PANES_PER_TAB: usize = 3;
+const MAX_PANE_DEPTH: usize = 3;
+const MAX_PANES_PER_TAB: usize = 4;
 const DIVIDER_PX: f32 = 6.0;
 
 struct Divider {
@@ -1250,27 +1254,38 @@ impl App<'_> {
     ) -> Option<Session> {
         fn parse_expr(expr: &str) -> Option<(PaneTree, usize)> {
             let chars: Vec<char> = expr.chars().collect();
-            fn node(chars: &[char], pos: &mut usize, next_leaf: &mut usize) -> Option<PaneTree> {
+            fn node(
+                chars: &[char],
+                pos: &mut usize,
+                next_leaf: &mut usize,
+                depth: usize,
+            ) -> Option<PaneTree> {
                 match chars.get(*pos) {
                     Some('L') => {
+                        if *next_leaf >= MAX_PANES_PER_TAB {
+                            return None;
+                        }
                         *pos += 1;
                         let leaf = *next_leaf;
                         *next_leaf += 1;
                         Some(PaneTree::Leaf(leaf))
                     }
                     Some('H') | Some('V') => {
+                        if depth >= MAX_PANE_DEPTH {
+                            return None;
+                        }
                         let horizontal = chars[*pos] == 'H';
                         *pos += 1;
                         if chars.get(*pos) != Some(&'(') {
                             return None;
                         }
                         *pos += 1;
-                        let first = node(chars, pos, next_leaf)?;
+                        let first = node(chars, pos, next_leaf, depth + 1)?;
                         if chars.get(*pos) != Some(&',') {
                             return None;
                         }
                         *pos += 1;
-                        let second = node(chars, pos, next_leaf)?;
+                        let second = node(chars, pos, next_leaf, depth + 1)?;
                         if chars.get(*pos) != Some(&')') {
                             return None;
                         }
@@ -1287,7 +1302,7 @@ impl App<'_> {
             }
             let mut pos = 0;
             let mut next_leaf = 0;
-            let tree = node(&chars, &mut pos, &mut next_leaf)?;
+            let tree = node(&chars, &mut pos, &mut next_leaf, 0)?;
             (pos == chars.len()).then_some((tree, next_leaf))
         }
 
@@ -1310,11 +1325,13 @@ impl App<'_> {
                 .strip_prefix("tab")
                 .and_then(|n| n.parse::<usize>().ok())
             {
-                if let Some((tree, leaves)) = parse_expr(value.trim()) {
-                    while saved.len() <= idx {
-                        saved.push((PaneTree::Leaf(0), 0, 0));
+                if idx < 64 {
+                    if let Some((tree, leaves)) = parse_expr(value.trim()) {
+                        while saved.len() <= idx {
+                            saved.push((PaneTree::Leaf(0), 0, 0));
+                        }
+                        saved[idx] = (tree, leaves, 0);
                     }
-                    saved[idx] = (tree, leaves, 0);
                 }
             } else if let Some(idx) = key
                 .trim()
@@ -2743,6 +2760,19 @@ impl ApplicationHandler<Event> for App<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.last_config_check.elapsed() >= Duration::from_millis(250) {
+            self.last_config_check = Instant::now();
+            let text = Config::config_path().and_then(|p| std::fs::read_to_string(p).ok());
+            if text != self.config_text {
+                self.config_text = text.clone();
+                let next = text.as_deref().map(Config::parse).unwrap_or_default();
+                if next.theme != self.config.theme || next.logo != self.config.logo {
+                    self.config.theme = next.theme;
+                    self.config.logo = next.logo;
+                    self.refresh();
+                }
+            }
+        }
         if self
             .latency
             .as_ref()
@@ -2938,6 +2968,22 @@ impl ApplicationHandler<Event> for App<'_> {
             WindowEvent::KeyboardInput { event, .. }
                 if event.state.is_pressed() && !self.ime_composing =>
             {
+                if self.modifiers.control_key() && !self.modifiers.alt_key() {
+                    let delta = match &event.logical_key {
+                        Key::Character(key) if key == "+" || key == "=" => 2,
+                        Key::Character(key) if key == "-" || key == "_" => -2,
+                        _ => 0,
+                    };
+                    if delta != 0 {
+                        if renderer::zoom(delta) {
+                            for tab_idx in 0..self.tabs.len() {
+                                self.resize_tab_panes(tab_idx);
+                            }
+                            self.refresh();
+                        }
+                        return;
+                    }
+                }
                 let control_shift = self.modifiers.control_key() && self.modifiers.shift_key();
                 if self.modifiers.control_key() && event.logical_key == Key::Named(NamedKey::Tab) {
                     let count = self.tabs.len();

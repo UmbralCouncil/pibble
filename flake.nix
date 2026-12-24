@@ -12,7 +12,7 @@
         # Phase 1 application (default).
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "pibble";
-          version = "0.1.9";
+          version = "0.2.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];

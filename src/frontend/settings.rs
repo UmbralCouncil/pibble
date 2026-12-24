@@ -162,7 +162,7 @@ fn settings(path: &Path) -> io::Result<()> {
                     if key == "tmux" {
                         "Use tmux for newly opened panes? Restart Pibble to apply."
                     } else if key == "logo" {
-                        "Show the Pibble logo? Restart Pibble to apply."
+                        "Show the Pibble logo?"
                     } else {
                         "Allow terminal applications to access the clipboard?"
                     },
@@ -212,7 +212,7 @@ fn appearance(path: &Path) -> io::Result<()> {
         if choice == "Preset" {
             let choices = ["dark", "light", "amoled", "solarized-dark", "solarized-light"]
                 .map(|name| (name.into(), name.replace('-', " ")));
-            if let Some(name) = menu("Theme preset", "Select a preset. Restart Pibble to apply.", &choices, "dark")? {
+            if let Some(name) = menu("Theme preset", "Select a preset.", &choices, "dark")? {
                 let parent = path.parent().unwrap();
                 std::fs::create_dir_all(parent)?;
                 let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -230,7 +230,7 @@ fn appearance(path: &Path) -> io::Result<()> {
             }).collect();
             if let Some(key) = menu("Theme colors", "Select a color to edit.", &items, "bg")? {
                 let current = items.iter().find(|(name, _)| name == &key).unwrap().1.as_str();
-                if let Some(value) = input(&key, "Enter a six-digit hex color (#RRGGBB). Restart Pibble to apply.", current)? {
+                if let Some(value) = input(&key, "Enter a six-digit hex color (#RRGGBB).", current)? {
                     let hex = value.strip_prefix('#').unwrap_or(&value);
                     if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                         update(path, &format!("theme.{key}"), &format!("#{hex}"))?;

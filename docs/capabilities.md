@@ -96,8 +96,8 @@ remain available for attaching to tmux sessions.
 - Tabs (windowed tab bar when many), each with independent PTYs, history,
   selection, titles (OSC title or foreground process), and accessibility
   identity. Ctrl+Tab / Ctrl+Shift+Tab cycle; tabs announce on switch.
-- Split panes per tab: nested tree, **depth ≤ 2, ≤ 3 panes per tab**
-  (mirrors the former GSK app's constants). Splitting again in the same
+- Split panes per tab: nested tree, **depth ≤ 3, ≤ 4 panes per tab**.
+  Splitting again in the same
   direction as the parent split unsplits (toggle-collapse).
 - Commands: split side-by-side (Ctrl+Shift+S), split stacked
   (Ctrl+Shift+H), close pane (Ctrl+Alt+W; closing the last pane closes
@@ -195,7 +195,8 @@ AccessKit tree (bridges to AT-SPI2 on Linux):
 AMOLED, Solarized Dark, Solarized Light). Appearance → Colors edits each
 theme color as a hex value. The config file accepts `logo = false`,
 `theme = "solarized-dark"`, and `theme.bg = "#002b36"` style overrides.
-Restart Pibble after changing appearance settings.
+Appearance settings update open windows automatically. Ctrl+Plus and
+Ctrl+Minus change text size in the current Pibble process.
 
 Pane header strips and visible split divider bars are removed. The
 focused pane's thin outline remains.

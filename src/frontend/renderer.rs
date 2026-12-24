@@ -113,7 +113,17 @@ fn emoji_bitmap(
 }
 
 pub fn font_px(scale: f64) -> f32 {
-    18.0 * scale as f32
+    FONT_PX.load(std::sync::atomic::Ordering::Relaxed) as f32 * scale as f32
+}
+
+static FONT_PX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(18);
+
+pub fn zoom(delta: i32) -> bool {
+    let old = FONT_PX.load(std::sync::atomic::Ordering::Relaxed);
+    let new = (old as i32 + delta).clamp(10, 40) as u32;
+    if new == old { return false; }
+    FONT_PX.store(new, std::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 pub fn cell_size(font: &Font, scale: f64) -> (f32, f32) {
